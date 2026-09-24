@@ -1,0 +1,35 @@
+# The checks that need no hardware.
+#
+# The go job runs `go test ./...`, which includes the loopback half of the
+# acceptance suite, and `make lint-go`: gofmt, go vet, golangci-lint and
+# staticcheck, the two linters installed by `make lint-tools` against the
+# Go version go.mod names. The rust job runs `make -C relay-rs lint test`:
+# rustfmt, clippy with warnings denied, and the unit tests.
+#
+# Left out: the rig, which `make acceptance` and `make bench` need (two
+# cross-wired 25 GbE NICs, root, and the namespaces scripts/setup-net.sh
+# builds), and the C relay, which needs libbpf and kernel headers that know
+# struct xsk_tx_metadata (6.8) and is only ever run on the rig.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+      - run: make lint-tools
+      - run: PATH="$(go env GOPATH)/bin:$PATH" make lint-go
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -C relay-rs lint test

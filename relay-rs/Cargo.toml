@@ -1,0 +1,39 @@
+[package]
+name = "rs_afxdp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "cmd/go_afxdp in Rust: the same AF_XDP relay, for what the language costs"
+
+[dependencies]
+anyhow = "1"
+aya = "0.14"
+clap = { version = "4", features = ["derive"] }
+hmac = "0.12"
+memmap2 = "0.9"
+rustix = { version = "1", features = ["event", "net", "param", "thread"] }
+sha2 = "0.10"
+# Only signal_hook::flag and consts; the default channel and iterator
+# features are not used.
+signal-hook = { version = "0.3", default-features = false }
+
+[dev-dependencies]
+aya-obj = "0.3"
+tempfile = "3"
+
+# `unsafe` is denied for the crate and allowed back in exactly one module,
+# src/xsk/ring.rs, which turns the ring memory the kernel maps into the process
+# into atomics. See that file, and README.md, for why nothing else needs it.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"

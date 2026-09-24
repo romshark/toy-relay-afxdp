@@ -1,0 +1,41 @@
+# Static analysis for the C relay. `make -C relay-c lint` runs this alongside
+# cppcheck and a strict -Werror build.
+#
+# The checks that find bugs, not the ones that argue about taste. This is
+# kernel-style C: no braces around single statements, assignment inside `if`,
+# short names, and literal constants next to the structure layouts they
+# describe. readability-* rejects all four on every line it sees, and a linter
+# that reports 465 style complaints hides the six findings that matter.
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  performance-*,
+  portability-*,
+  misc-*,
+  -bugprone-assignment-in-if-condition,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -cert-err33-c,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -misc-include-cleaner
+
+# Every check that is on is an error: this is a gate, not a report.
+WarningsAsErrors: '*'
+HeaderFilterRegex: 'relay\.h'
+
+# Why those six checks are off:
+#   bugprone-assignment-in-if-condition  `if ((rc = f()) < 0)` is the idiom
+#                                        this code is written in.
+#   bugprone-easily-swappable-parameters fires on every (ptr, len) pair.
+#   bugprone-narrowing-conversions       17 hits, all the printf arithmetic in
+#                                        summary(); section 9 of
+#                                        review-repository.md reached the same
+#                                        conclusion about -Wconversion.
+#   cert-err33-c                         the errcheck argument: close() and
+#                                        friends on the way out.
+#   ...DeprecatedOrUnsafeBufferHandling  wants C11 Annex K (memcpy_s), which
+#                                        glibc does not implement.
+#   misc-include-cleaner                 wants every type relay.h pulls in
+#                                        re-included at each use site.

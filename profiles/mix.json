@@ -1,0 +1,9 @@
+{
+  "_comment": "A rough internet mix: mostly small, a tail of large. Weights are packet counts, not bytes, so the byte share of the large stream is much higher than 1 in 12 suggests.",
+  "duration": "30s",
+  "streams": [
+    { "name": "small",  "weight": 7, "frame_len": 128,  "fwd_ip": "10.0.2.2", "fwd_port": 40001 },
+    { "name": "medium", "weight": 4, "frame_len": 590,  "fwd_ip": "10.0.2.2", "fwd_port": 40001 },
+    { "name": "large",  "weight": 1, "frame_len": 1514, "fwd_ip": "10.0.2.2", "fwd_port": 40001 }
+  ]
+}

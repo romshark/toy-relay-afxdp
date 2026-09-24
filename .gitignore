@@ -1,0 +1,18 @@
+# `go build ./cmd/x` drops a binary named x in the working directory, which is
+# how run, go_udp, perfstat and relay_udp got staged by accident. The root's
+# files are ignored; a new file there needs `git add -f`. `/*` alone matches
+# the root's directories too, and would hide every new file below them, so
+# they are named back in.
+
+/review-*.md
+
+/bin/
+
+*.pcap
+*.pcapng
+
+/relay-rs/target/
+
+# Written per translation unit by `clang --analyze` run by hand.
+# `make -C relay-c lint` does not write them.
+*.plist

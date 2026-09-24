@@ -1,0 +1,11 @@
+The code in this directory comes from the SCION border router's AF_XDP
+underlay (https://github.com/scionproto/scion, PR #4892) and is used under the
+Apache License, Version 2.0, a copy of which is in LICENSE beside this file.
+Every SCION-authored file keeps its "Copyright SCION Association" header.
+bpf_helpers.h and bpf_helper_defs.h come from libbpf by way of cilium/ebpf
+and carry no copyright line (ebpf/README.md), and sockfilter_bpfel.go is
+bpf2go output.
+
+Local changes are documented in afxdp/MODIFICATIONS.md.
+
+The rest of this repository is under the MIT License; see ../LICENSE.

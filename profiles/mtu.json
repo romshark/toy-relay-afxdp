@@ -1,0 +1,7 @@
+{
+  "_comment": "Full 1500-byte MTU frames: byte-rate bound. One core reaches 25 Gbit/s here, so this is where the wire is the limit rather than the code.",
+  "duration": "30s",
+  "streams": [
+    { "name": "mtu", "weight": 1, "frame_len": 1514, "fwd_ip": "10.0.2.2", "fwd_port": 40001 }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "_comment": "128-byte frames: small enough to be packet-rate bound, large enough to be a plausible packet.",
+  "duration": "30s",
+  "streams": [
+    { "name": "small", "weight": 1, "frame_len": 128, "fwd_ip": "10.0.2.2", "fwd_port": 40001 }
+  ]
+}

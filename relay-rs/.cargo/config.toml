@@ -1,0 +1,25 @@
+# The C relay is built at -march=native, chosen by measurement (see
+# relay-c/README.md); this is the same choice for the same reason, so that the
+# compiler's target is not a variable when the two are compared. The binary
+# then runs only on CPUs like the one that built it, as the C one does.
+#
+# Except for `sha`, which is turned back off, and must stay off. It lets sha2
+# pick its SHA-NI backend at compile time rather than on the first call, and
+# the backend it picks that way is about thirty times slower. Measured on the
+# rig, 66-byte frames, unlimited, the relay otherwise identical:
+#
+#	-C target-cpu=native                        4171 ns per packet
+#	-C target-cpu=native -C target-feature=-sha  140 ns
+#	-C target-cpu=x86-64-v3                      139 ns
+#
+# Under perf the slow build spends 99% of its cycles in Verifier::verify. With
+# the feature off, sha2 dispatches on cpufeatures' runtime CPUID check instead,
+# finds SHA-NI, and uses it. The binary contains sha256rnds2 either way, so
+# this is which path reaches those instructions, not whether they are there.
+#
+# Worse, it's a cliff rather than a slope: the relay measured 138 ns with this
+# feature on until unrelated code was added to the crate, and then 4171 with
+# nothing about the HMAC changed. Leaving it off is what makes the build
+# reproducible, and the row worth comparing against the C one at all.
+[build]
+rustflags = ["-C", "target-cpu=native", "-C", "target-feature=-sha"]

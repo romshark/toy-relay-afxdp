@@ -1,0 +1,7 @@
+{
+  "_comment": "The smallest frame this format allows: 14 Ethernet + 20 IPv4 + 8 UDP + 24 wire header, with no payload. Worst case for per-packet cost.",
+  "duration": "30s",
+  "streams": [
+    { "name": "min", "weight": 1, "frame_len": 66, "fwd_ip": "10.0.2.2", "fwd_port": 40001 }
+  ]
+}

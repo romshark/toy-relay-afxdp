@@ -1,0 +1,35 @@
+# Static analysis for the Go relays and their harness. `make lint` runs this,
+# alongside `staticcheck` and, for the other two relays, clang-tidy/cppcheck
+# and clippy.
+#
+# The standard set (errcheck, govet, ineffassign, staticcheck, unused) runs,
+# with the bug-finding analyzers enabled below added to it. No style linter
+# is enabled.
+version: "2"
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+linters:
+  default: standard
+  enable:
+    - bidichk        # invisible bidi runes in source
+    - copyloopvar    # loop-variable capture
+    - durationcheck  # a Duration multiplied by a Duration
+    - errorlint      # %v where %w was meant, == where errors.Is was meant
+    - makezero       # make([]T, n) followed by append
+    - nilerr         # return nil after finding err != nil
+    - reassign       # assignment to another package's variable
+    - unconvert      # conversion of a value to the type it already has
+    - wastedassign   # a write no read can see
+
+# No exclusions. An unchecked error is written `_ =` at the site, where the
+# decision is visible in the diff and greppable, or it is handled. A rule here
+# would suppress by method name across every type in the repo and every type
+# added later, which is how a rule whose comment said "teardown" came to cover
+# bufio.Writer.Flush and exec.Cmd.Wait.
+
+formatters:
+  enable:
+    - gofmt
