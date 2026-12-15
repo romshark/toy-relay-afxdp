@@ -32,7 +32,7 @@ func TestOnlyGoDeploymentsCarryGoRuntimeSettings(t *testing.T) {
 func TestEveryAfxdpRowPinsItsXDPMode(t *testing.T) {
 	for _, im := range All {
 		switch im.Pkg {
-		case pkgGo, pkgGoOpt, pkgC, pkgRust:
+		case pkgGo, pkgGoOpt, pkgC, pkgRust, pkgZig:
 		default:
 			continue
 		}

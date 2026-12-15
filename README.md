@@ -36,6 +36,7 @@ The benchmarks focus on single-flow performance. RSS can spread different flows 
 | [cmd/go_afxdp_o/](cmd/go_afxdp_o/) | The same relay with the HMAC unwrapped: Go's SHA-256 assembly driven directly, no `crypto/hmac` |
 | [relay-c/](relay-c/) | The same AF_XDP relay in C, for what the language costs; `-shared-umem` is its copy-free row |
 | [relay-rs/](relay-rs/) | The same AF_XDP relay in Rust, `unsafe` confined to the rings; `-shared-umem` likewise |
+| [relay-zig/](relay-zig/) | The same AF_XDP relay in Zig, the standard library and libbpf; `-shared-umem` likewise |
 | [cmd/run/](cmd/run/) | Benchmark driver |
 | [cmd/perfstat/](cmd/perfstat/) | Hardware counters, topdown and symbol profiles per forwarded packet, as a Markdown report |
 | [acceptance/](acceptance/) | Shared conformance tests |
@@ -71,7 +72,7 @@ sudo ./scripts/setup-net.sh
 sudo ./scripts/teardown-net.sh
 ```
 
-The C and Rust relays use the same XDP object, wire format, ring geometry,
+The C, Rust and Zig relays use the same XDP object, wire format, ring geometry,
 flags, and tuned deployment as the Go AF_XDP relay. Their READMEs document
 language-specific dependencies and constraints. The shared acceptance suite
 checks all implementations at the sink.
@@ -151,7 +152,7 @@ C relay uses clang where available with `-O2 -march=native`.
 
 ## Deployment requirements
 
-Four AF_XDP relays produce eleven deployment rows. `_cp` selects copy mode,
+Five AF_XDP relays produce fourteen deployment rows. `_cp` selects copy mode,
 `_zc` selects zero-copy, and `_su` selects zero-copy with one UMEM shared by
 both sockets. `go_afxdp_o` uses `_ozc` and `_osu` for its two rows.
 
@@ -178,6 +179,9 @@ Runtime requirements only, one row per deployment. The capabilities column is wh
 | `rs_afxdp_cp` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.4+ | XDP | one NIC queue | `ethtool` |
 | `rs_afxdp_zc` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.4+ | XDP, zero-copy | one NIC queue | `ethtool` |
 | `rs_afxdp_su` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.10+ | XDP, zero-copy | two NICs, agreeing on mode | `ethtool` |
+| `zig_afxdp_cp` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.4+ | XDP | one NIC queue | - |
+| `zig_afxdp_zc` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.4+ | XDP, zero-copy | one NIC queue | - |
+| `zig_afxdp_su` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.10+ | XDP, zero-copy | two NICs, agreeing on mode | - |
 
 What each capability is for:
 
@@ -186,7 +190,7 @@ What each capability is for:
 - **`BPF`** loads the programs and creates the maps. It is `CAP_BPF` from Linux 5.8; before that the same work wanted `CAP_SYS_ADMIN`, which still satisfies all three checks. On kernels before 5.11 the maps are also charged against `RLIMIT_MEMLOCK`, which these relays do not raise.
 - The UDP rows need no capabilities. They bind unprivileged port 40000, and `go_udp_o` disables `SO_BUSY_POLL` by default.
 
-What is in **also needs** is a program, not a library. `go_afpacket` runs `nft` for the raw-table rule that keeps the kernel's ICMP replies off the wire; `-kernel-drop=false` skips it and floods the sender instead. The Go and Rust AF_XDP relays run `ethtool -X` to collapse the RSS table and put it back, so they want that binary on the path; `-rss=false` steers nothing and needs neither. The C relay is the exception: it does the same thing through the `SIOCETHTOOL` ioctl and needs no external program at all. In Rust that ioctl would be an `unsafe` call for something that runs twice per process, so relay-rs shells out instead. All three collapse only a table that is the even spread `ethtool -X equal N` writes, and refuse any other, since that is the one table `ethtool -X` can put back.
+What is in **also needs** is a program, not a library. `go_afpacket` runs `nft` for the raw-table rule that keeps the kernel's ICMP replies off the wire; `-kernel-drop=false` skips it and floods the sender instead. The Go and Rust AF_XDP relays run `ethtool -X` to collapse the RSS table and put it back, so they want that binary on the path; `-rss=false` steers nothing and needs neither. The C and Zig relays are the exception: they do the same thing through the `SIOCETHTOOL` ioctl and need no external program at all. In Rust that ioctl would be an `unsafe` call for something that runs twice per process, so relay-rs shells out instead. All four collapse only a table that is the even spread `ethtool -X equal N` writes, and refuse any other, since that is the one table `ethtool -X` can put back.
 
 Where the kernel versions come from, and what is wanted rather than required:
 
@@ -198,7 +202,7 @@ Where the kernel versions come from, and what is wanted rather than required:
 - **Zero-copy** is required by every AF_XDP row but the `_cp` ones, which ask for copy mode and so need nothing of the driver beyond XDP. `-xdp-mode zerocopy` makes a driver's refusal a failed bind, so a row cannot quietly measure copy mode under a zero-copy name; `-xdp-mode auto`, the binaries' default and no row's, falls back on the errnos drivers use to decline and says in the banner which it got. On this mlx5 zero-copy also needs an XDP program on the *egress* device, which the relays attach themselves.
 - **Checksum offload** needs `struct xsk_tx_metadata` and the netdev-netlink feature query, both Linux 6.8, and a NIC that advertises it; without either the checksum is computed on the CPU. **Huge pages** are tried for the UMEM and ordinary pages used when there are none.
 
-Build requirements are a different list and live with each relay: [relay-c/](relay-c/) needs libbpf and libcrypto, [relay-rs/](relay-rs/) needs only a Rust toolchain, and the Go rows need only the module.
+Build requirements are a different list and live with each relay: [relay-c/](relay-c/) needs libbpf and libcrypto, [relay-rs/](relay-rs/) needs only a Rust toolchain, [relay-zig/](relay-zig/) needs Zig 0.17.1 and libbpf, and the Go rows need only the module.
 
 ## Running benchmarks
 
@@ -254,19 +258,19 @@ The programs require the same `WIRE_KEY`. `cmd/run` and the acceptance suite set
 ## Testing
 
 ```sh
-make test                       # all three languages, no hardware, no root
+make test                       # all four languages, no hardware, no root
 make acceptance                 # the rig half; needs root and the namespaces
 ```
 
-`make test` runs `go test ./...`, the C relay's unit tests (`make -C relay-c test`, once as built for the relay and again under ASan and UBSan with clang and gcc) and the Rust ones (`cargo test`). Together they cover the parts the three implementations have to agree on byte for byte: the wire format, the checksums, the frame builder and parser, the key decoder and the neighbour-table parser. None of it needs a NIC or root, and [.github/workflows/ci.yml](.github/workflows/ci.yml) runs all of `make test` and `make lint` on every push.
+`make test` runs `go test ./...`, the C relay's unit tests (`make -C relay-c test`, once as built for the relay and again under ASan and UBSan with clang and gcc), the Rust ones (`cargo test`) and the Zig ones (`zig build test`). Together they cover the parts the four implementations have to agree on byte for byte: the wire format, the checksums, the frame builder and parser, the key decoder and the neighbour-table parser. None of it needs a NIC or root, and [.github/workflows/ci.yml](.github/workflows/ci.yml) runs all of `make test` and `make lint` on every push.
 
 `make acceptance` is the other half: every implementation, as the real binary, forwarding across the rig. All of them run the same cases and every assertion is made at the sink, on what came out the far end, never on what a relay says about itself. It needs root, for `setns` and `ip netns exec`, and the namespaces [scripts/setup-net.sh](scripts/setup-net.sh) builds. `go test ./...` runs the hermetic half of it on loopback, which is what CI gets.
 
 ## Static analysis
 
 ```sh
-make lint                       # all three
-make lint-go / lint-c / lint-rust
+make lint                       # all four
+make lint-go / lint-c / lint-rust / lint-zig
 make lint-tools                 # (re)install the two Go linters
 ```
 
@@ -277,6 +281,7 @@ A finding fails the build. Each language gets the analyzers that find bugs, not 
 | Go | `gofmt`, `go vet`, `golangci-lint`, `staticcheck` | `.golangci.yml` |
 | C | `clang` and `gcc` at `-Werror`, `gcc -fanalyzer`, `clang-tidy`, `cppcheck` | `relay-c/.clang-tidy`, `relay-c/Makefile` |
 | Rust | `cargo fmt --check`, `cargo clippy -D warnings` | `relay-rs/Makefile` |
+| Zig | `zig fmt --check --ast-check`; the compiler rejects unused locals, shadowing and discarded errors | `relay-zig/Makefile` |
 
 The C analysers read the tests as well as the relay.
 
@@ -338,6 +343,9 @@ Shared UMEM removes the payload copy between ingress and egress sockets, and
 saved 14 to 21 ns per packet. With separate UMEMs the three languages are
 within 4 ns of each other (137 to 141 ns), inside the run-to-run spread. With
 a shared UMEM Go is 2 to 3 ns behind C and 4 to 7 ns behind Rust.
+
+The Zig relay postdates that run. [relay-zig/](relay-zig/README.md#results)
+has its own run, with the C and Rust rows measured again beside it.
 
 `go_afxdp_o` replaces `crypto/hmac` with `fastsigner.Signer` ([wire/fastsigner/](wire/fastsigner/)), which is experimental and says so. At 66-byte frames,
 the change reduced the Go relay from 2,112 instructions and 768 cycles per

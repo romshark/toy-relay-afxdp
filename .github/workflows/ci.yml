@@ -1,13 +1,6 @@
-# The checks that need no hardware.
-#
-# The go job runs `go test -short ./...`, which includes the loopback half of the
-# acceptance suite, and `make lint-go`: gofmt, go vet, golangci-lint and
-# staticcheck, the two linters installed by `make lint-tools` against the
-# Go version go.mod names. The rust job runs `make -C relay-rs lint test`:
-# rustfmt, clippy with warnings denied, and the unit tests.
-#
-# Left out: the rig, which `make acceptance` and `make bench` need
-# (two cross-wired 25 GbE NICs, root, and the namespaces scripts/setup-net.sh builds).
+# The checks that need no hardware. Left out: the rig,
+# which `make acceptance` and `make bench` need (two cross-wired 25 GbE NICs, root,
+# and the namespaces scripts/setup-net.sh builds).
 name: CI
 
 on:
@@ -22,11 +15,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # Includes the loopback half of the acceptance suite.
       # -short skips TestPacerRate, the only test that checks it.
       # The pacer sleeps 100 us at a time and caps credit at a 400 us window.
       # Runner wakeups are late enough to lose credit: 43-84% of the target rate
       # in the first three runs, against the test's 95% floor.
       - run: go test -short ./...
+      # Builds the linters with the Go that go.mod names.
+      # A golangci-lint built by an older Go refuses to run.
       - run: make lint-tools
       - run: PATH="$(go env GOPATH)/bin:$PATH" make lint-go
 
@@ -50,3 +46,17 @@ jobs:
       - run: make -C relay-c lint test
       # The tests do not compile main.c, xsk.c or xdp.c, and lint links nothing.
       - run: make -C relay-c
+
+  zig:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # setup-zig downloads from the community mirrors, as ziglang.org asks of CI,
+      # and caches Zig's build cache: a cold `zig build test` takes over a minute.
+      # Keep the version equal to relay-zig/build.zig.zon.
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      # The unit tests share the relay's module, which links libbpf.
+      - run: sudo apt-get update && sudo apt-get install -y libbpf-dev
+      - run: make -C relay-zig lint test
