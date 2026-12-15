@@ -151,6 +151,12 @@ func makeRelayRs(out string) *exec.Cmd {
 	return exec.Command("make", "-s", "-C", "relay-rs", "OUT="+out)
 }
 
+// makeRelayZig builds the Zig relay the same way, running zig as the user who
+// invoked sudo, whose ~/.local/opt has the toolchain and whose cache it uses.
+func makeRelayZig(out string) *exec.Cmd {
+	return exec.Command("make", "-s", "-C", "relay-zig", "OUT="+out)
+}
+
 // afxdpTuned assigns separate physical cores to the relay and each NIC's
 // interrupts. CPUs 4, 6, and 8 do not overlap the generator or sink CPUs.
 var afxdpTuned = Tuning{
@@ -257,6 +263,9 @@ var afxdpTable = []struct {
 	{"rs_afxdp_cp", pkgRust, argsCopy},
 	{"rs_afxdp_zc", pkgRust, argsZerocopy},
 	{"rs_afxdp_su", pkgRust, argsShared},
+	{"zig_afxdp_cp", pkgZig, argsCopy},
+	{"zig_afxdp_zc", pkgZig, argsZerocopy},
+	{"zig_afxdp_su", pkgZig, argsShared},
 }
 
 const (
@@ -264,6 +273,7 @@ const (
 	pkgGoOpt = "./cmd/go_afxdp_o"
 	pkgC     = "relay-c"
 	pkgRust  = "relay-rs"
+	pkgZig   = "relay-zig"
 )
 
 // The shared-UMEM rows carry -xdp-mode zerocopy too. It reaches only their
@@ -280,8 +290,8 @@ var (
 func afxdpImpls() []Impl {
 	impls := make([]Impl, 0, len(afxdpTable))
 	for _, row := range afxdpTable {
-		// The machine is the same for all three languages; only the Go rows
-		// have a runtime to tell anything.
+		// The machine is the same for every language; only the Go rows have
+		// a runtime to tell anything.
 		var build func(string) *exec.Cmd
 		tuning := &afxdpTunedGo
 		switch row.pkg {
@@ -289,6 +299,8 @@ func afxdpImpls() []Impl {
 			build, tuning = makeRelayC, &afxdpTuned
 		case pkgRust:
 			build, tuning = makeRelayRs, &afxdpTuned
+		case pkgZig:
+			build, tuning = makeRelayZig, &afxdpTuned
 		}
 		impls = append(impls, Impl{
 			Name:   row.name,
