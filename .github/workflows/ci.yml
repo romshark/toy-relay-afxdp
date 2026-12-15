@@ -1,8 +1,6 @@
 # The checks that need no hardware. Left out: the rig,
 # which `make acceptance` and `make bench` need (two cross-wired 25 GbE NICs, root,
-# and the namespaces scripts/setup-net.sh builds), and the C relay,
-# which needs libbpf and kernel headers that know struct xsk_tx_metadata (6.8)
-# and is only ever run on the rig.
+# and the namespaces scripts/setup-net.sh builds).
 name: CI
 
 on:
@@ -29,6 +27,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make -C relay-rs lint test
+
+  c:
+    # Pinned, not ubuntu-latest: the kernel headers, libbpf, clang-tidy and
+    # cppcheck come from the distribution, and a newer clang-tidy brings new
+    # checks that would fail the job with no change to the code. 24.04's
+    # linux-libc-dev is 6.8, the first with struct xsk_tx_metadata.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: >-
+          sudo apt-get update && sudo apt-get install -y
+          make pkg-config clang gcc libbpf-dev libssl-dev clang-tidy cppcheck
+      - run: make -C relay-c lint test
+      # The tests do not compile main.c, xsk.c or xdp.c, and lint links nothing.
+      - run: make -C relay-c
 
   zig:
     runs-on: ubuntu-latest
