@@ -258,7 +258,7 @@ make test                       # all three languages, no hardware, no root
 make acceptance                 # the rig half; needs root and the namespaces
 ```
 
-`make test` runs `go test ./...`, the C relay's unit tests (`make -C relay-c test`) and the Rust ones (`cargo test`). Together they cover the parts the three implementations have to agree on byte for byte: the wire format, the checksums, the frame builder and parser, the key decoder and the neighbour-table parser. None of it needs a NIC or root, and [.github/workflows/ci.yml](.github/workflows/ci.yml) runs the Go and Rust halves of `make test` and `make lint` on every push.
+`make test` runs `go test ./...`, the C relay's unit tests (`make -C relay-c test`, once as built for the relay and again under ASan and UBSan with clang and gcc) and the Rust ones (`cargo test`). Together they cover the parts the three implementations have to agree on byte for byte: the wire format, the checksums, the frame builder and parser, the key decoder and the neighbour-table parser. None of it needs a NIC or root, and [.github/workflows/ci.yml](.github/workflows/ci.yml) runs all of `make test` and `make lint` on every push.
 
 `make acceptance` is the other half: every implementation, as the real binary, forwarding across the rig. All of them run the same cases and every assertion is made at the sink, on what came out the far end, never on what a relay says about itself. It needs root, for `setns` and `ip netns exec`, and the namespaces [scripts/setup-net.sh](scripts/setup-net.sh) builds. `go test ./...` runs the hermetic half of it on loopback, which is what CI gets.
 
@@ -275,7 +275,7 @@ A finding fails the build. Each language gets the analyzers that find bugs, not 
 | | tools | configured in |
 |---|---|---|
 | Go | `gofmt`, `go vet`, `golangci-lint`, `staticcheck` | `.golangci.yml` |
-| C | `clang` and `gcc` at `-Werror`, `clang-tidy`, `cppcheck` | `relay-c/.clang-tidy`, `relay-c/Makefile` |
+| C | `clang` and `gcc` at `-Werror`, `gcc -fanalyzer`, `clang-tidy`, `cppcheck` | `relay-c/.clang-tidy`, `relay-c/Makefile` |
 | Rust | `cargo fmt --check`, `cargo clippy -D warnings` | `relay-rs/Makefile` |
 
 The C analysers read the tests as well as the relay.

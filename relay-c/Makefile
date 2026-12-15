@@ -4,8 +4,10 @@
 #   make                         -> ../bin/c_afxdp
 #   make OUT=/somewhere/c_afxdp  -> there (what cmd/run and the
 #                                   acceptance suite do)
-#   make lint                    -> clang and gcc at -Werror, clang-tidy,
-#                                   cppcheck; see the lint target
+#   make test                    -> unit tests, then again under ASan and
+#                                   UBSan with clang and gcc
+#   make lint                    -> clang and gcc at -Werror, gcc -fanalyzer,
+#                                   clang-tidy, cppcheck; see the lint target
 #
 # Needs libbpf (to load the XDP object), libcrypto (SHA-256 with SHA-NI), and
 # kernel headers new enough to know struct xsk_tx_metadata (6.8).
@@ -27,7 +29,8 @@ OUT ?= ../bin/c_afxdp
 # README says it's one of the things being compared. A build that silently
 # lost its optimisation flags would report the wrong number.
 CFLAGS ?= -O2 -march=native
-ALL_CFLAGS := $(CFLAGS) -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE
+BASE_CFLAGS := -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE
+ALL_CFLAGS := $(CFLAGS) $(BASE_CFLAGS)
 CPPFLAGS := $(shell pkg-config --cflags libbpf libcrypto)
 LIBS := $(shell pkg-config --libs libbpf libcrypto)
 
@@ -56,19 +59,39 @@ all: $(OUT)
 TEST_SRCS := test.c wire.c ether.c net.c flags.c
 TEST_BIN := ../bin/c_afxdp_test
 
+# The same tests again under AddressSanitizer and UndefinedBehaviorSanitizer,
+# once per compiler. The Go and Rust relays bounds-check this parsing and
+# checksum code at run time; C does not, and an out-of-bounds read or a
+# misaligned load would otherwise pass the tests. -fno-sanitize-recover makes
+# the first finding fail the run. A sanitized run prints its output only when
+# it fails.
+SAN_CFLAGS := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+	-fno-sanitize-recover=all
+
 .PHONY: test
 test:
 	@mkdir -p $(dir $(TEST_BIN))
 	@$(CC) $(CPPFLAGS) $(ALL_CFLAGS) $(LDFLAGS) -o $(TEST_BIN) $(TEST_SRCS) $(LIBS)
 	@$(TEST_BIN)
+	@for cc in clang gcc; do \
+		command -v $$cc >/dev/null 2>&1 || { echo "test: no $$cc, sanitizers skipped"; continue; }; \
+		echo "  $$cc -fsanitize=address,undefined"; \
+		bin=$(TEST_BIN)_san_$$cc; \
+		$$cc $(CPPFLAGS) $(SAN_CFLAGS) $(BASE_CFLAGS) $(LDFLAGS) -o $$bin $(TEST_SRCS) $(LIBS) || exit 1; \
+		out=$$(UBSAN_OPTIONS=print_stacktrace=1 $$bin 2>&1) || { echo "$$out"; exit 1; }; \
+	done
 
-# Static analysis with three tools, because they find different things: the
+# Static analysis with several tools, because they find different things: the
 # compilers' own warnings, clang and gcc each seeing things the other does not,
-# clang-tidy for the path-sensitive analyzer, and cppcheck for a second opinion
-# from a different engine. Checks are configured in .clang-tidy; see the
-# comment there for which are off and why.
+# two path-sensitive analyzers (clang's through clang-tidy, and gcc's
+# -fanalyzer), and cppcheck for a second opinion from a different engine.
+# Checks are configured in .clang-tidy; see the comment there for which are off
+# and why.
 #
-#   make lint          -> all three, first failure stops it
+# -fanalyzer runs only when gcc generates code. With -fsyntax-only it is
+# skipped without a word, which is why that step compiles to /dev/null.
+#
+#   make lint          -> all of them, first failure stops it
 #
 # -Wformat-nonliteral is off because quiet_libbpf is a vprintf forwarder, which
 # is what a non-literal format string is for. -Wconversion is off because it
@@ -86,6 +109,11 @@ lint:
 		echo "  $$cc -Werror"; \
 		$$cc -fsyntax-only $(CPPFLAGS) -D_GNU_SOURCE $(LINT_CFLAGS) $(LINT_SRCS) || exit 1; \
 	done
+	@command -v gcc >/dev/null 2>&1 || { echo "lint: no gcc, -fanalyzer skipped"; exit 0; }; \
+		echo "  gcc -fanalyzer"; \
+		for f in $(LINT_SRCS); do \
+			gcc -fanalyzer -c -o /dev/null $(CPPFLAGS) -D_GNU_SOURCE $(LINT_CFLAGS) $$f || exit 1; \
+		done
 	@command -v $(TIDY) >/dev/null 2>&1 || { echo "lint: no $(TIDY), skipped"; exit 0; }; \
 		echo "  clang-tidy"; \
 		log=$$(mktemp); rc=0; \
