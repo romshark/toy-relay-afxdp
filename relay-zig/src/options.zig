@@ -20,7 +20,6 @@ pub const Options = struct {
     rss: bool = true,
     csum: bool = true,
     csum_offload: bool = true,
-    shared_umem: bool = false,
     /// -stats in seconds; 0 turns the progress lines off.
     stats: f64 = 1,
 };
@@ -28,8 +27,8 @@ pub const Options = struct {
 pub const usage =
     \\usage: zig_afxdp -in IFACE [-out IFACE] [-listen IP:PORT] [-egress IP:PORT]
     \\    [-next-hop IP] [-queue N] [-rss=false] [-xdp-mode auto|zerocopy|copy]
-    \\    [-shared-umem] [-cpu N] [-batch N] [-frames N]
-    \\    [-ttl N] [-csum=false] [-csum-offload=false] [-stats DURATION]
+    \\    [-cpu N] [-batch N] [-frames N] [-ttl N]
+    \\    [-csum=false] [-csum-offload=false] [-stats DURATION]
     \\
 ;
 
@@ -67,7 +66,6 @@ const Flag = enum {
     rss,
     csum,
     @"csum-offload",
-    @"shared-umem",
     h,
     help,
 };
@@ -99,7 +97,7 @@ pub fn parse(args: []const [:0]const u8, diag: *Diagnostic) Error!Options {
             return diag.fail(error.Usage, "flag provided but not defined: -{s}", .{name});
         switch (flag) {
             .h, .help => return error.Usage,
-            .rss, .csum, .@"csum-offload", .@"shared-umem" => {
+            .rss, .csum, .@"csum-offload" => {
                 const v = if (value) |s|
                     parseGoBool(s) orelse return diag.fail(
                         error.Invalid,
@@ -112,7 +110,6 @@ pub fn parse(args: []const [:0]const u8, diag: *Diagnostic) Error!Options {
                     .rss => o.rss = v,
                     .csum => o.csum = v,
                     .@"csum-offload" => o.csum_offload = v,
-                    .@"shared-umem" => o.shared_umem = v,
                     else => unreachable,
                 }
                 continue;
@@ -311,11 +308,10 @@ test parseGoDuration {
 test "parse accepts the registry's command line and Go's forms" {
     var d: Diagnostic = .{};
     var o = try parse(&.{
-        "-next-hop",    "10.0.2.2",   "-in",       "bottom_1",
-        "-out",         "bottom_2",   "-listen",   "10.0.1.2:40000",
-        "-egress",      "10.0.2.1:0", "-stats",    "0",
-        "-cpu",         "4",          "-xdp-mode", "zerocopy",
-        "-shared-umem",
+        "-next-hop", "10.0.2.2",   "-in",       "bottom_1",
+        "-out",      "bottom_2",   "-listen",   "10.0.1.2:40000",
+        "-egress",   "10.0.2.1:0", "-stats",    "0",
+        "-cpu",      "4",          "-xdp-mode", "zerocopy",
     }, &d);
     try t.expectEqualStrings("bottom_1", o.in);
     try t.expectEqualStrings("bottom_2", o.out);
@@ -323,7 +319,7 @@ test "parse accepts the registry's command line and Go's forms" {
     try t.expectEqual(4, o.cpu);
     try t.expectEqual(0, o.stats);
     try t.expectEqual(.zerocopy, o.mode);
-    try t.expect(o.shared_umem and o.rss and o.csum);
+    try t.expect(o.rss and o.csum and o.csum_offload);
 
     o = try parse(&.{
         "--in", "x",  "-rss=false",   "-csum=F", "-csum-offload=0",
@@ -337,8 +333,8 @@ test "parse accepts the registry's command line and Go's forms" {
     try t.expectEqual(8192, o.frames);
     try t.expectEqual(64, o.ttl);
 
-    o = try parse(&.{ "-in=y", "-shared-umem=true", "--" }, &d);
-    try t.expect(std.mem.eql(u8, o.in, "y") and o.shared_umem);
+    o = try parse(&.{ "-in=y", "-rss=true", "--" }, &d);
+    try t.expect(std.mem.eql(u8, o.in, "y") and o.rss);
 }
 
 test "parse refuses what Go refuses, and a positional argument" {

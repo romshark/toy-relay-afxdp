@@ -179,7 +179,7 @@ const Relay = struct {
     c: Counters = .{},
 };
 
-/// Batch is the per-batch scratch the forwarding loops reuse.
+/// Batch is the per-batch scratch the forwarding loop reuses.
 const Batch = struct {
     got: []xsk.Desc,
     addrs: []u64,
@@ -199,103 +199,8 @@ const Batch = struct {
     }
 };
 
-/// Stop is what ended a forwarding loop other than a signal.
+/// Stop is what ended the forwarding loop other than a signal.
 const Stop = struct { what: []const u8, err: sys.Error };
-
-/// forward relays batches between two UMEMs, copying each payload into a TX
-/// frame. It returns instead of exiting, so main prints the counters of a
-/// failed run too; those are the ones most wanted.
-fn forward(r: *Relay, rep: *Reporter, b: Batch) ?Stop {
-    const umem = r.rx.umem;
-    const tx_umem = r.tx.umem;
-    const listen = r.listen;
-    const offload = r.offload;
-    const md = r.tx.tx_md_len;
-    const c = &r.c;
-    while (!stopping.load(.monotonic)) {
-        const n = r.rx.recv(b.got);
-        if (n == 0) {
-            // The one syscall on the receive path. A relay that keeps up
-            // never reaches it.
-            r.rx.wait(100) catch |err| return .{ .what = "poll", .err = err };
-            rep.soon();
-            rep.tick(c);
-            continue;
-        }
-
-        var ntx: usize = 0;
-        for (b.got[0..n]) |d| {
-            const frame = umem[d.addr..][0..d.len];
-            c.rx_packets += 1;
-            c.rx_bytes += d.len;
-
-            const span = ether.parse(frame, listen.ip, listen.port) orelse {
-                c.filtered += 1;
-                continue;
-            };
-            const pkt = frame[span.off..][0..span.len];
-            switch (wire.check(pkt)) {
-                .ok => {},
-                .malformed => {
-                    c.malformed += 1;
-                    continue;
-                },
-                .oversize => {
-                    c.oversize += 1;
-                    continue;
-                },
-            }
-            // Before anything in the header is believed, including where it
-            // says to go.
-            if (!r.verifier.ok(pkt)) {
-                c.bad_mac += 1;
-                continue;
-            }
-
-            const addr = r.tx.nextFrame() orelse {
-                c.tx_errors += 1;
-                continue;
-            };
-            const out = tx_umem[addr + md .. addr + r.tx.frame_size];
-            const payload = pkt[wire.header_len..];
-            const laid = r.builder.layout(
-                out,
-                wire.dstIp(pkt),
-                wire.dstPort(pkt),
-                payload.len,
-            );
-            if (offload) {
-                @memcpy(out[ether.header_len..][0..payload.len], payload);
-                xsk.writeTxMetadata(
-                    tx_umem[addr..][0..xsk.tx_md_len],
-                    ether.csum_start,
-                    ether.csum_offset,
-                );
-                r.builder.finishOffload(out, laid);
-            } else {
-                r.builder.finishSum(
-                    out,
-                    laid,
-                    ether.csumCopy(out[ether.header_len..], payload),
-                );
-            }
-            b.addrs[ntx] = addr;
-            b.lens[ntx] = @intCast(laid.len);
-            ntx += 1;
-            c.tx_bytes += laid.len;
-        }
-
-        r.rx.release(b.got[0..n]);
-        if (ntx != 0) {
-            r.tx.submit(b.addrs[0..ntx], b.lens[0..ntx], offload) catch |err|
-                return .{ .what = "submit", .err = err };
-            r.tx.flush() catch |err| return .{ .what = "flush", .err = err };
-            c.tx_packets += ntx;
-        }
-        rep.tick(c);
-    }
-    return null;
-}
 
 /// recycle returns frames the egress NIC is done with to the ingress fill ring,
 /// before receive can starve.
@@ -308,11 +213,12 @@ fn recycle(r: *Relay, done: []u64) void {
     }
 }
 
-/// forwardShared relays batches through one UMEM, rewriting the headers in
+/// forward relays batches through one UMEM, rewriting the headers in
 /// front of each received payload and transmitting the frame where it lies.
 /// Rejected frames go back to the fill ring at once, sent ones once the
-/// egress NIC completes them.
-fn forwardShared(r: *Relay, rep: *Reporter, b: Batch) ?Stop {
+/// egress NIC completes them. It returns instead of exiting, so main prints
+/// the counters of a failed run too; those are the ones most wanted.
+fn forward(r: *Relay, rep: *Reporter, b: Batch) ?Stop {
     const umem = r.rx.umem;
     const listen = r.listen;
     const offload = r.offload;
@@ -322,6 +228,8 @@ fn forwardShared(r: *Relay, rep: *Reporter, b: Batch) ?Stop {
         const n = r.rx.recv(b.got);
         if (n == 0) {
             recycle(r, b.done);
+            // The one syscall on the receive path. A relay that keeps up
+            // never reaches it.
             r.rx.wait(100) catch |err| return .{ .what = "poll", .err = err };
             rep.soon();
             rep.tick(c);
@@ -357,6 +265,8 @@ fn forwardShared(r: *Relay, rep: *Reporter, b: Batch) ?Stop {
                     continue;
                 },
             }
+            // Before anything in the header is believed, including where it
+            // says to go.
             if (!r.verifier.ok(pkt)) {
                 c.bad_mac += 1;
                 b.back[nback] = d.addr;
@@ -478,13 +388,7 @@ pub fn main(init: std.process.Init) !void {
         fatal("open queue {d} on {s}: {t}", .{ o.queue, o.in, err });
     var xout = xdp.Iface.attachPass(o.out) catch |err|
         fatal("prepare {s} for AF_XDP TX: {t}", .{ o.out, err });
-    var txc = cfg;
-    txc.tx_only = true;
-    const opened = if (o.shared_umem)
-        xsk.Socket.openShared(gpa, txc, &xout, &rx)
-    else
-        xsk.Socket.open(gpa, txc, &xout);
-    const tx = opened catch |err|
+    const tx = xsk.Socket.openShared(gpa, cfg, &xout, &rx) catch |err|
         fatal("open TX queue {d} on {s}: {t}", .{ o.queue, o.out, err });
 
     var r: Relay = .{
@@ -513,18 +417,13 @@ pub fn main(init: std.process.Init) !void {
         "sending from {d}.{d}.{d}.{d}:{d} ({s})\n", .{
         name, o.listen, o.in, o.queue, e[0], e[1], e[2], e[3], egress.port, o.out,
     }) catch {};
-    w.print("  AF_XDP in Zig, one thread{s}; rx zerocopy={}, tx zerocopy={}, " ++
-        "batch {d} (-xdp-mode {t})\n", .{
-        if (o.shared_umem) ", one UMEM shared by both sockets" else "",
-        r.rx.zerocopy,
-        r.tx.zerocopy,
-        o.batch,
-        o.mode,
+    w.print("  AF_XDP in Zig, one thread, one UMEM shared by both sockets; " ++
+        "rx zerocopy={}, tx zerocopy={}, batch {d} (-xdp-mode {t})\n", .{
+        r.rx.zerocopy, r.tx.zerocopy, o.batch, o.mode,
     }) catch {};
-    w.print("  {d} UMEM frames{s}; next hop {s} is " ++
+    w.print("  {d} UMEM frames; next hop {s} is " ++
         "{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}; UDP checksums {}\n", .{
         o.frames,
-        if (o.shared_umem) "" else " per socket",
         peer.ip,
         m[0],
         m[1],
@@ -534,18 +433,12 @@ pub fn main(init: std.process.Init) !void {
         m[5],
         o.csum,
     }) catch {};
-    if (r.offload and o.shared_umem) {
+    if (r.offload) {
         w.writeAll("  UDP checksum offloaded to the NIC: " ++
             "the payload is read once, for the MAC, and never copied\n") catch {};
-    } else if (o.csum and o.shared_umem) {
+    } else if (o.csum) {
         w.writeAll("  UDP checksum on the CPU: " ++
             "the payload is read twice, and never copied\n") catch {};
-    } else if (r.offload) {
-        w.writeAll("  UDP checksum offloaded to the NIC: " ++
-            "the payload is walked once, for the MAC\n") catch {};
-    } else if (o.csum) {
-        w.writeAll("  UDP checksum folded into the copy: " ++
-            "two walks over the payload, not three\n") catch {};
     }
     if (o.csum and !r.offload and o.csum_offload)
         w.writeAll("  note: the device does not offer checksum offload " ++
@@ -573,7 +466,7 @@ pub fn main(init: std.process.Init) !void {
 
     const start = now();
     var rep: Reporter = .{ .w = w, .every = o.stats, .start = start, .last = start };
-    const stop = if (o.shared_umem) forwardShared(&r, &rep, b) else forward(&r, &rep, b);
+    const stop = forward(&r, &rep, b);
     summary(w, &r.c, now() - start, &r.rx, &r.tx);
     if (stop) |s| fatal("{s}: {t}", .{ s.what, s.err });
 

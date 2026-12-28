@@ -75,8 +75,7 @@ fn pseudoHeader(src: Ip4, dst: Ip4, udp_length: usize) u32 {
     return sum16(&src, 0) + sum16(&dst, 0) + 17 + @as(u32, @intCast(udp_length));
 }
 
-/// csumSum returns the folded ones-complement sum of src:
-/// csumCopy without the copy, for a payload that stays where it is.
+/// csumSum returns the folded ones-complement sum of src.
 pub fn csumSum(src: []const u8) u32 {
     var sum: u64 = 0;
     var carries: u64 = 0;
@@ -87,25 +86,6 @@ pub fn csumSum(src: []const u8) u32 {
         carries += r[1];
     }
     return fold16(sum16(src[i..], fold64(sum, carries)));
-}
-
-/// csumCopy copies src to the start of dst and returns the folded
-/// ones-complement sum of it, in the one pass over the payload.
-pub fn csumCopy(dst: []u8, src: []const u8) u32 {
-    std.debug.assert(dst.len >= src.len);
-    var sum: u64 = 0;
-    var carries: u64 = 0;
-    var i: usize = 0;
-    while (i + 8 <= src.len) : (i += 8) {
-        const v = src[i..][0..8];
-        dst[i..][0..8].* = v.*;
-        const r = @addWithOverflow(sum, std.mem.readInt(u64, v, .big));
-        sum = r[0];
-        carries += r[1];
-    }
-    const tail = src[i..];
-    @memcpy(dst[i..][0..tail.len], tail);
-    return fold16(sum16(tail, fold64(sum, carries)));
 }
 
 /// Builder writes egress frames from a template, like ether.Builder.
@@ -195,8 +175,7 @@ pub const Builder = struct {
         put16(frame[csum_start + csum_offset ..], @intCast(fold16(laid.pseudo)));
     }
 
-    /// finishSum completes the UDP checksum from the payload sum csumCopy or
-    /// csumSum returned.
+    /// finishSum completes the UDP checksum from the payload sum csumSum returned.
     pub fn finishSum(b: *const Builder, frame: []u8, laid: Laid, paysum: u32) void {
         if (!b.csum) return;
         const c = ~@as(u16, @intCast(fold16(laid.pseudo + laid.udp_header + paysum)));
@@ -207,7 +186,7 @@ pub const Builder = struct {
 
 const t = std.testing;
 
-/// plainSum is an independent 16-bit reference for csumCopy and csumSum.
+/// plainSum is an independent 16-bit reference for csumSum.
 fn plainSum(b: []const u8) u32 {
     var sum: u32 = 0;
     var i: usize = 0;
@@ -217,18 +196,11 @@ fn plainSum(b: []const u8) u32 {
     return sum;
 }
 
-test "csumCopy and csumSum at every length and alignment" {
+test "csumSum at every length" {
     var src: [300]u8 = undefined;
     for (&src, 0..) |*b, i| b.* = @truncate(i * 31 + 7);
-    var dst: [300]u8 = undefined;
-    for (0..src.len + 1) |n| {
-        @memset(&dst, 0xcc);
-        const want = plainSum(src[0..n]);
-        try t.expectEqual(want, csumCopy(&dst, src[0..n]));
-        try t.expectEqualSlices(u8, src[0..n], dst[0..n]);
-        try t.expect(std.mem.allEqual(u8, dst[n..], 0xcc));
-        try t.expectEqual(want, csumSum(src[0..n]));
-    }
+    for (0..src.len + 1) |n|
+        try t.expectEqual(plainSum(src[0..n]), csumSum(src[0..n]));
 
     // All ones sums to 0xffff, which must not fold to zero.
     try t.expectEqual(0xffff, csumSum(&(@as([64]u8, @splat(0xff)))));
@@ -239,7 +211,6 @@ test "csumCopy and csumSum at every length and alignment" {
     @memset(edge[0..16], 0xff);
     edge[23] = 1;
     try t.expectEqual(plainSum(&edge), csumSum(&edge));
-    try t.expectEqual(plainSum(&edge), csumCopy(&dst, &edge));
 }
 
 const test_src_mac = [6]u8{ 0x02, 0, 0, 0, 0, 1 };
@@ -262,7 +233,8 @@ test "Builder writes the bytes internal/ether.Builder writes" {
     var b: Builder = .init(test_src_mac, test_dst_mac, test_src_ip, 40000, 64, true);
     var frame: [max_frame]u8 = undefined;
     const laid = b.layout(&frame, test_dst_ip, 40001, payload.len);
-    b.finishSum(&frame, laid, csumCopy(frame[header_len..], &payload));
+    @memcpy(frame[header_len..][0..payload.len], &payload);
+    b.finishSum(&frame, laid, csumSum(&payload));
     try t.expectEqualSlices(u8, &gold, frame[0..laid.len]);
 }
 
@@ -277,7 +249,8 @@ test "Builder checksums verify, by software and by offload" {
     for ([_]usize{ 0, 1, 7, 8, 9, 63, 64, 65, 1448, wire.max_packet }) |paylen| {
         const laid = b.layout(&frame, test_dst_ip, 40001, paylen);
         const n = laid.len;
-        b.finishSum(&frame, laid, csumCopy(frame[header_len..], payload[0..paylen]));
+        @memcpy(frame[header_len..][0..paylen], payload[0..paylen]);
+        b.finishSum(&frame, laid, csumSum(payload[0..paylen]));
         try t.expectEqual(0xffff, plainSum(frame[eth_len..][0..ip_len]));
         const udp_length = udp_len + paylen;
         const len_hi: u8 = @intCast(udp_length >> 8);
@@ -335,7 +308,8 @@ test parse {
     var frame: [max_frame]u8 = undefined;
     const laid = b.layout(&frame, test_dst_ip, 40001, payload.len);
     const n = laid.len;
-    b.finishSum(&frame, laid, csumCopy(frame[header_len..], &payload));
+    @memcpy(frame[header_len..][0..payload.len], &payload);
+    b.finishSum(&frame, laid, csumSum(&payload));
 
     const s = parse(frame[0..n], test_dst_ip, 40001).?;
     try t.expectEqual(header_len, s.off);

@@ -96,7 +96,6 @@ pub const Config = struct {
     tx_size: u32 = default_ring,
     cq_size: u32 = default_ring,
     batch: u32 = default_batch,
-    tx_only: bool = false,
     prefer_zerocopy: bool = true,
     /// Fail the bind instead of falling back to copy mode,
     /// so a zero-copy row cannot record copy-mode results.
@@ -120,18 +119,19 @@ pub const Socket = struct {
     tx: Ring(linux.xdp_desc) = .{},
     fq: Ring(u64) = .{},
     cq: Ring(u64) = .{},
-    /// The TX freelist; its first nfree entries are free.
-    free_frames: []u64 = &.{},
-    nfree: u32 = 0,
+    /// Frames submit reclaimed while the TX ring was full, which completed
+    /// hands out before new completions. The first nreclaimed entries are valid.
+    reclaimed: []u64 = &.{},
+    nreclaimed: u32 = 0,
     maps: [4][]align(page) u8 = undefined,
     nmaps: usize = 0,
 
-    /// open registers a UMEM, maps the rings and binds to iface. A receiving
-    /// socket's fill ring holds frames [0, rx_size) before the bind, so no
-    /// frame the XDP program redirects finds it empty; the TX freelist holds the rest.
+    /// open registers a UMEM, maps the rings and binds the receive socket,
+    /// which owns the UMEM, to iface. Its fill ring holds frames [0, rx_size)
+    /// before the bind, so no frame the XDP program redirects finds it empty.
+    /// The frames past rx_size stay unused, as they do in cmd/go_afxdp.
     pub fn open(gpa: Allocator, cfg: Config, iface: *const xdp.Iface) !Socket {
         var c = cfg;
-        if (c.tx_only) c.rx_size = 0;
         c.batch = @min(c.batch, 256);
         if (c.frame_size > std.heap.pageSize() or c.num_frames < c.tx_size + c.rx_size)
             return error.InvalidArgument;
@@ -166,26 +166,24 @@ pub const Socket = struct {
             try setsockopt(s.fd, XDP.UMEM_REG, &reg);
         }
 
-        // A UMEM owner needs fill and completion rings even to only transmit.
-        const fill = if (c.tx_only) c.cq_size else c.rx_size;
-        try setsockopt(s.fd, XDP.UMEM_FILL_RING, &fill);
+        // This socket never transmits. A UMEM owner must register a completion
+        // ring, and the TX ring matches underlay/afxdp's geometry.
+        try setsockopt(s.fd, XDP.UMEM_FILL_RING, &c.rx_size);
         try setsockopt(s.fd, XDP.UMEM_COMPLETION_RING, &c.cq_size);
         try setsockopt(s.fd, XDP.TX_RING, &c.tx_size);
-        if (!c.tx_only) try setsockopt(s.fd, XDP.RX_RING, &c.rx_size);
+        try setsockopt(s.fd, XDP.RX_RING, &c.rx_size);
 
         var off: linux.xdp_mmap_offsets = undefined;
         try getsockopt(s.fd, XDP.MMAP_OFFSETS, &off);
         try s.mapRing(&s.tx, off.tx, c.tx_size, XDP.PGOFF_TX_RING);
-        if (!c.tx_only) try s.mapRing(&s.rx, off.rx, c.rx_size, XDP.PGOFF_RX_RING);
-        try s.mapRing(&s.fq, off.fr, fill, XDP.UMEM_PGOFF_FILL_RING);
+        try s.mapRing(&s.rx, off.rx, c.rx_size, XDP.PGOFF_RX_RING);
+        try s.mapRing(&s.fq, off.fr, c.rx_size, XDP.UMEM_PGOFF_FILL_RING);
         try s.mapRing(&s.cq, off.cr, c.cq_size, XDP.UMEM_PGOFF_COMPLETION_RING);
         s.tx.cached_cons = c.tx_size;
 
-        if (!c.tx_only) {
-            for (0..c.rx_size) |i| s.fq.slots[i] = i * c.frame_size;
-            s.fq.cached_prod = c.rx_size;
-            s.fq.publish();
-        }
+        for (0..c.rx_size) |i| s.fq.slots[i] = i * c.frame_size;
+        s.fq.cached_prod = c.rx_size;
+        s.fq.publish();
 
         var sa: linux.sockaddr.xdp = .{
             .flags = @as(u16, if (c.prefer_zerocopy) XDP.ZEROCOPY else XDP.COPY) |
@@ -208,14 +206,7 @@ pub const Socket = struct {
             },
             else => return err,
         };
-        if (!c.tx_only) try iface.registerXsk(c.queue, s.fd);
-
-        s.free_frames = try gpa.alloc(u64, c.num_frames - c.rx_size);
-        for (s.free_frames, c.rx_size..) |*f, i| f.* = i * c.frame_size;
-        s.nfree = @intCast(s.free_frames.len);
-
-        s.csum_offload = s.tx_md_len != 0 and s.zerocopy and
-            (net.txChecksumOffload(iface.ifindex) catch false);
+        try iface.registerXsk(c.queue, s.fd);
         return s;
     }
 
@@ -268,8 +259,8 @@ pub const Socket = struct {
         try getsockopt(s.fd, XDP.OPTIONS, &opts);
         s.zerocopy = opts.flags & XDP.OPTIONS_ZEROCOPY != 0;
 
-        // Empty, but submit reclaims into it while waiting for ring space.
-        s.free_frames = try gpa.alloc(u64, s.num_frames);
+        // Room for every frame submit can reclaim while the TX ring is full.
+        s.reclaimed = try gpa.alloc(u64, s.num_frames);
 
         s.csum_offload = s.tx_md_len != 0 and s.zerocopy and
             (net.txChecksumOffload(iface.ifindex) catch false);
@@ -284,8 +275,8 @@ pub const Socket = struct {
         s.umem = &.{};
         for (s.maps[0..s.nmaps]) |m| _ = linux.munmap(m.ptr, m.len);
         s.nmaps = 0;
-        gpa.free(s.free_frames);
-        s.free_frames = &.{};
+        gpa.free(s.reclaimed);
+        s.reclaimed = &.{};
     }
 
     fn mapRing(
@@ -336,15 +327,7 @@ pub const Socket = struct {
         return n;
     }
 
-    /// release returns received frames to the fill ring.
-    pub fn release(s: *Socket, got: []const Desc) void {
-        for (got) |d| {
-            s.fq.slots[s.fq.cached_prod & s.fq.mask] = d.addr;
-            s.fq.cached_prod +%= 1;
-        }
-        s.fq.publish();
-    }
-
+    /// releaseAddrs returns frames to the fill ring.
     pub fn releaseAddrs(s: *Socket, addrs: []const u64) void {
         for (addrs) |a| {
             s.fq.slots[s.fq.cached_prod & s.fq.mask] = a;
@@ -357,9 +340,9 @@ pub const Socket = struct {
     /// reclaimed while waiting for ring space first, and returns how many.
     pub fn completed(s: *Socket, out: []u64) usize {
         var n: usize = 0;
-        while (n < out.len and s.nfree > 0) : (n += 1) {
-            s.nfree -= 1;
-            out[n] = s.free_frames[s.nfree];
+        while (n < out.len and s.nreclaimed > 0) : (n += 1) {
+            s.nreclaimed -= 1;
+            out[n] = s.reclaimed[s.nreclaimed];
         }
         const r = &s.cq;
         const entries = @min(r.available(), out.len - n);
@@ -377,8 +360,8 @@ pub const Socket = struct {
         const entries = @min(r.available(), max);
         if (entries == 0) return 0;
         for (0..entries) |_| {
-            s.free_frames[s.nfree] = r.slots[r.cached_cons & r.mask] & s.baseMask();
-            s.nfree += 1;
+            s.reclaimed[s.nreclaimed] = r.slots[r.cached_cons & r.mask] & s.baseMask();
+            s.nreclaimed += 1;
             r.cached_cons +%= 1;
         }
         @atomicStore(u32, r.cons, r.cached_cons, .release);
@@ -389,14 +372,6 @@ pub const Socket = struct {
     /// metadata headroom; frames are aligned, so masking finds the frame.
     fn baseMask(s: *const Socket) u64 {
         return ~@as(u64, s.frame_size - 1);
-    }
-
-    /// nextFrame pops a TX frame. Its writable bytes start tx_md_len past
-    /// the returned address and run to the end of the frame.
-    pub fn nextFrame(s: *Socket) ?u64 {
-        if (s.nfree == 0 and s.pollCompletions(s.batch) == 0) return null;
-        s.nfree -= 1;
-        return s.free_frames[s.nfree];
     }
 
     fn kick(s: *Socket) sys.Error!void {
@@ -456,8 +431,7 @@ pub const Socket = struct {
 /// follows md. Written in the forwarding loop, the cache line is still hot
 /// from the headers next to it.
 pub fn writeTxMetadata(md: *[tx_md_len]u8, csum_start: u16, csum_offset: u16) void {
-    // Unaligned: with a shared UMEM it moves with the received IP header
-    // length, in steps of 4.
+    // Unaligned: it moves with the received IP header length, in steps of 4.
     const m: *align(1) TxMetadata = @ptrCast(md);
     m.* = .{
         .flags = TXMD_FLAGS_CHECKSUM,
