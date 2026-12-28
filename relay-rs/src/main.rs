@@ -61,7 +61,7 @@ struct Options {
     /// frames per receive batch
     #[arg(long, default_value_t = 64)]
     batch: u32,
-    /// UMEM frames per socket
+    /// UMEM frames
     #[arg(long, default_value_t = 8192)]
     frames: u32,
     /// TTL of forwarded packets
@@ -73,10 +73,6 @@ struct Options {
     /// let the NIC compute UDP checksums when it can, instead of the CPU
     #[arg(long = "csum-offload", default_value_t = true, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true", value_parser = parse_go_bool)]
     csum_offload: bool,
-    /// share one UMEM between the two sockets, so that a received frame is
-    /// transmitted from where it lies and no payload is copied
-    #[arg(long = "shared-umem", default_value_t = false, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true", value_parser = parse_go_bool)]
-    shared_umem: bool,
     /// progress interval, 0 to print only the summary
     #[arg(long, default_value = "1s", value_parser = parse_go_duration)]
     stats: Duration,
@@ -262,7 +258,6 @@ fn run() -> Result<()> {
         tx_size: half,
         cq_size: half,
         batch: o.batch,
-        tx_only: false,
         prefer_zerocopy: o.xdp_mode != XdpMode::Copy,
         no_fallback: o.xdp_mode == XdpMode::Zerocopy,
         ..xsk::Config::default()
@@ -279,85 +274,41 @@ fn run() -> Result<()> {
         tx_size: half,
         cq_size: half,
         batch: o.batch,
-        tx_only: true,
-        prefer_zerocopy: o.xdp_mode != XdpMode::Copy,
-        no_fallback: o.xdp_mode == XdpMode::Zerocopy,
         ..xsk::Config::default()
     };
-    // Either a socket with a UMEM of its own, and a copy per packet, or one
-    // bound over the receive socket's, and none.
-    let tx = if o.shared_umem {
-        TxKind::Shared(
-            xsk::SharedTx::open(tx_conf, xout.ifindex(), &rx)
-                .with_context(|| format!("open TX queue {} on {out_iface}", o.queue))?,
-        )
-    } else {
-        TxKind::Own(
-            xsk::Socket::open(tx_conf, xout.ifindex())
-                .with_context(|| format!("open TX queue {} on {out_iface}", o.queue))?,
-        )
-    };
-    if let TxKind::Own(tx) = &tx {
-        ensure!(
-            tx.tx_frame_len() >= ether::MAX_FRAME,
-            "a TX frame holds {} bytes, less than the {}-byte maximum frame",
-            tx.tx_frame_len(),
-            ether::MAX_FRAME
-        );
-    }
-    let (tx_zerocopy, tx_csum_offload) = match &tx {
-        TxKind::Own(t) => (t.is_zerocopy(), t.is_csum_offload()),
-        TxKind::Shared(t) => (t.is_zerocopy(), t.is_csum_offload()),
-    };
+    let tx = xsk::SharedTx::open(tx_conf, xout.ifindex(), &rx)
+        .with_context(|| format!("open TX queue {} on {out_iface}", o.queue))?;
 
-    // Checksum offload requires zero-copy mode and device support. Software
-    // checksum calculation shares the payload-copy pass.
-    let offload = o.csum_offload && o.csum && tx_csum_offload;
+    // Checksum offload requires zero-copy mode and device support.
+    let offload = o.csum_offload && o.csum && tx.is_csum_offload();
 
     println!(
         "{NAME}: receiving on {listen} ({} queue {}), sending from {egress} ({out_iface})",
         o.in_iface, o.queue
     );
     println!(
-        "  AF_XDP in Rust, one thread{}; rx zerocopy={}, tx zerocopy={}, batch {} (-xdp-mode {})",
-        if o.shared_umem {
-            ", one UMEM shared by both sockets"
-        } else {
-            ""
-        },
+        "  AF_XDP in Rust, one thread, one UMEM shared by both sockets; rx zerocopy={}, tx zerocopy={}, batch {} (-xdp-mode {})",
         rx.is_zerocopy(),
-        tx_zerocopy,
+        tx.is_zerocopy(),
         o.batch,
         o.xdp_mode.name()
     );
     println!(
-        "  {} UMEM frames{}; next hop {} is {}; UDP checksums {}",
+        "  {} UMEM frames; next hop {} is {}; UDP checksums {}",
         o.frames,
-        if o.shared_umem { "" } else { " per socket" },
         peer.ip,
         net::format_mac(peer.mac),
         o.csum
     );
-    match (offload, o.csum, o.shared_umem) {
-        (true, _, true) => println!(
+    if offload {
+        println!(
             "  UDP checksum offloaded to the NIC: the payload is read once, for the MAC, and never copied"
-        ),
-        (false, true, true) => {
-            println!("  UDP checksum on the CPU: the payload is read twice, and never copied");
-            if o.csum_offload {
-                println!("  note: the device does not offer checksum offload on this queue");
-            }
+        );
+    } else if o.csum {
+        println!("  UDP checksum on the CPU: the payload is read twice, and never copied");
+        if o.csum_offload {
+            println!("  note: the device does not offer checksum offload on this queue");
         }
-        (true, _, false) => {
-            println!("  UDP checksum offloaded to the NIC: the payload is walked once, for the MAC")
-        }
-        (false, true, false) => {
-            println!("  UDP checksum folded into the copy: two walks over the payload, not three");
-            if o.csum_offload {
-                println!("  note: the device does not offer checksum offload on this queue");
-            }
-        }
-        (false, false, _) => {}
     }
     if o.rss {
         println!("  RSS collapsed onto queue {} for the run\n", o.queue);
@@ -372,42 +323,24 @@ fn run() -> Result<()> {
         pin(o.cpu)?;
     }
 
-    // A macro rather than a generic constructor: `Relay<T>` is built here for
-    // two different `T`, and a `fn new` would need a `TxHalf` bound wide
-    // enough to build with, which is more code than this.
-    macro_rules! relay {
-        ($tx:expr) => {
-            Relay {
-                rx,
-                tx: $tx,
-                build,
-                verifier: wire::Verifier::new(&key),
-                listen_ip: listen.ip().octets(),
-                listen_port: listen.port(),
-                offload,
-                batch: o.batch as usize,
-                counters: Counters::default(),
-            }
-        };
-    }
+    let mut relay = Relay {
+        rx,
+        tx,
+        build,
+        verifier: wire::Verifier::new(&key),
+        listen_ip: listen.ip().octets(),
+        listen_port: listen.port(),
+        offload,
+        batch: o.batch as usize,
+        counters: Counters::default(),
+    };
     let start = Instant::now();
     // The summary prints either way: a submit or flush error is exactly when
     // the counters and the socket statistics explain what happened, and
     // `cmd/run -v` reads them back to say why a row lost packets.
-    match tx {
-        TxKind::Own(tx) => {
-            let mut relay = relay!(tx);
-            let r = forward(&mut relay, &stopping, o.stats, start);
-            summary(&relay, start.elapsed());
-            r
-        }
-        TxKind::Shared(tx) => {
-            let mut relay = relay!(tx);
-            let r = forward_zc(&mut relay, &stopping, o.stats, start);
-            summary(&relay, start.elapsed());
-            r
-        }
-    }
+    let result = forward(&mut relay, &stopping, o.stats, start);
+    summary(&relay, start.elapsed());
+    result
 }
 
 /// Confines the process to one CPU. The relay is one thread, so this is the
@@ -426,16 +359,10 @@ fn pin(cpu: i32) -> Result<()> {
     rustix::thread::sched_setaffinity(None, &set).with_context(|| format!("pin to CPU {cpu}"))
 }
 
-/// Which transmit half was opened, before it is settled into a [`Relay`].
-enum TxKind {
-    Own(xsk::Socket),
-    Shared(xsk::SharedTx),
-}
-
 /// Everything the dataplane forwards between.
-struct Relay<T> {
+struct Relay {
     rx: xsk::Socket,
-    tx: T,
+    tx: xsk::SharedTx,
     build: ether::Builder,
     verifier: wire::Verifier,
     listen_ip: [u8; 4],
@@ -445,137 +372,10 @@ struct Relay<T> {
     counters: Counters,
 }
 
-/// The transmit half of a relay: a socket with a UMEM of its own, or one bound
-/// over the receive socket's. Only [`summary`] has to treat the two alike; the
-/// two dataplanes are written against the concrete types.
-trait TxHalf {
-    fn xdp_stats(&self) -> Result<xsk::Stats>;
-}
-
-impl TxHalf for xsk::Socket {
-    fn xdp_stats(&self) -> Result<xsk::Stats> {
-        xsk::Socket::stats(self)
-    }
-}
-
-impl TxHalf for xsk::SharedTx {
-    fn xdp_stats(&self) -> Result<xsk::Stats> {
-        xsk::SharedTx::stats(self)
-    }
-}
-
-/// Relays batches between separate UMEMs. Software checksum calculation shares
-/// the payload-copy pass.
-fn forward(
-    r: &mut Relay<xsk::Socket>,
-    stopping: &AtomicBool,
-    stats_every: Duration,
-    start: Instant,
-) -> Result<()> {
-    let Relay {
-        rx,
-        tx,
-        build,
-        verifier,
-        listen_ip,
-        listen_port,
-        offload,
-        batch,
-        counters: c,
-    } = r;
-    let (listen_ip, listen_port, offload) = (*listen_ip, *listen_port, *offload);
-    let csum = offload.then_some(xsk::CsumOffload {
-        start: ether::CSUM_START,
-        offset: ether::CSUM_OFFSET,
-    });
-    let mut descs = vec![xsk::Desc::default(); *batch];
-    let mut addrs: Vec<u64> = Vec::with_capacity(*batch);
-    let mut lens: Vec<u32> = Vec::with_capacity(*batch);
-    let mut reporter = Reporter::new(start, stats_every);
-    let mut rounds: u32 = 0;
-
-    while !stopping.load(Ordering::Relaxed) {
-        let got = rx.recv(&mut descs);
-        if got.is_empty() {
-            // Nothing in the ring. The only syscall on the receive path, and
-            // a relay that is keeping up never reaches it. An idle round
-            // already cost 100 ms; the clock is free.
-            rx.wait(100)?;
-            rounds = 255;
-        } else {
-            addrs.clear();
-            lens.clear();
-            for d in got {
-                c.rx_packets += 1;
-                c.rx_bytes += u64::from(d.len);
-
-                // Parse locates the payload and keeps validation identical across relays.
-                let Some((pkt, _)) = ether::parse(rx.frame(d), listen_ip, listen_port) else {
-                    c.filtered += 1;
-                    continue;
-                };
-                let h = match wire::parse_header(pkt) {
-                    Ok(h) => h,
-                    Err(wire::HeaderError::TooLong) => {
-                        c.oversize += 1;
-                        continue;
-                    }
-                    Err(_) => {
-                        c.malformed += 1;
-                        continue;
-                    }
-                };
-                // Before anything in the header is believed, including where
-                // it says to go.
-                if !verifier.verify(pkt) {
-                    c.bad_mac += 1;
-                    continue;
-                }
-
-                // Separate sockets use separate UMEMs, so forwarding requires a copy.
-                let Some(addr) = tx.next_frame() else {
-                    c.tx_errors += 1;
-                    continue;
-                };
-                let payload = wire::payload(pkt);
-                let out = tx.frame_mut(addr);
-                let (laid, body) = build.layout(out, h.dst_ip, h.dst_port, payload.len());
-                // Software checksum calculation shares the copy pass.
-                if offload {
-                    body.copy_from_slice(payload);
-                    build.finish_offload(out, &laid);
-                } else {
-                    let sum = ether::copy_checksum(body, payload);
-                    build.finish_sum(out, &laid, sum);
-                }
-                addrs.push(addr);
-                lens.push(laid.len as u32);
-                c.tx_bytes += laid.len as u64;
-            }
-
-            // Release the full batch with one fill-ring producer update.
-            rx.release(got);
-
-            if !addrs.is_empty() {
-                tx.submit(&addrs, &lens, csum).context("submit")?;
-                tx.flush_tx().context("flush")?;
-                c.tx_packets += addrs.len() as u64;
-            }
-        }
-
-        // The clock once every few hundred rounds, not every packet.
-        rounds = rounds.wrapping_add(1);
-        if rounds & 255 == 0 {
-            reporter.tick(c);
-        }
-    }
-    Ok(())
-}
-
 /// Relays batches through one UMEM. Rejected frames return directly to the fill
 /// ring. Transmitted frames return after completion.
-fn forward_zc(
-    r: &mut Relay<xsk::SharedTx>,
+fn forward(
+    r: &mut Relay,
     stopping: &AtomicBool,
     stats_every: Duration,
     start: Instant,
@@ -612,6 +412,9 @@ fn forward_zc(
         if n == 0 {
             // Reap completions before waiting so transmitted frames cannot starve RX.
             recycle(rx, tx, &mut done, done_max);
+            // The only syscall on the receive path, and a relay that is
+            // keeping up never reaches it. An idle round already cost 100 ms;
+            // the clock is free.
             rx.wait(100)?;
             rounds = 255;
         } else {
@@ -692,6 +495,7 @@ fn forward_zc(
             recycle(rx, tx, &mut done, done_max);
         }
 
+        // The clock once every few hundred rounds, not every packet.
         rounds = rounds.wrapping_add(1);
         if rounds & 255 == 0 {
             reporter.tick(c);
@@ -719,7 +523,7 @@ fn recycle(rx: &mut xsk::Socket, tx: &mut xsk::SharedTx, done: &mut Vec<u64>, ma
 /// The totals for the run, as relaystats.Summary prints them, then the socket
 /// counters that mean packets were lost inside the relay rather than before
 /// it. A clean run says nothing about errors.
-fn summary<T: TxHalf>(r: &Relay<T>, elapsed: Duration) {
+fn summary(r: &Relay, elapsed: Duration) {
     let c = &r.counters;
     let secs = elapsed.as_secs_f64();
     if secs <= 0.0 {
@@ -765,7 +569,7 @@ fn summary<T: TxHalf>(r: &Relay<T>, elapsed: Duration) {
             s.rx_dropped, s.rx_ring_full, s.rx_fill_ring_empty_descs, s.rx_invalid_descs
         );
     }
-    if let Ok(s) = r.tx.xdp_stats()
+    if let Ok(s) = r.tx.stats()
         && s.tx_invalid_descs + s.tx_ring_empty_descs > 0
     {
         println!(
@@ -809,7 +613,7 @@ mod tests {
         assert_eq!(o.egress.port(), 0);
         assert_eq!(o.stats, Duration::ZERO);
         assert_eq!(o.cpu, 4);
-        assert!(o.rss && o.csum && o.csum_offload && !o.shared_umem);
+        assert!(o.rss && o.csum && o.csum_offload);
         assert_eq!(o.xdp_mode, XdpMode::Auto);
         assert_eq!((o.batch, o.frames, o.ttl, o.queue), (64, 8192, 64, 0));
     }
@@ -820,7 +624,6 @@ mod tests {
             "-in",
             "x",
             "-rss=false",
-            "-shared-umem",
             "-xdp-mode",
             "zerocopy",
             "-csum-offload=false",
@@ -828,7 +631,7 @@ mod tests {
             "-1",
         ]))
         .unwrap();
-        assert!(!o.rss && o.shared_umem && !o.csum_offload && o.csum);
+        assert!(!o.rss && !o.csum_offload && o.csum);
         assert_eq!(o.xdp_mode, XdpMode::Zerocopy);
         assert_eq!(o.cpu, -1);
         let o = Options::try_parse_from(argv(&[

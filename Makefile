@@ -11,8 +11,8 @@ $(BIN)/%: FORCE
 	$(GO) build -o $@ ./cmd/$*
 
 # The C relay has its own Makefile; see relay-c/. This builds the one binary.
-# The deployments that are it with different flags, c_afxdp_cp, c_afxdp_zc
-# and c_afxdp_su, are built into bin/ by cmd/run, from the same source.
+# The deployments that are it with different flags, c_afxdp_cp and
+# c_afxdp_zc, are built into bin/ by cmd/run, from the same source.
 $(BIN)/c_afxdp: FORCE
 	@$(MAKE) -s -C relay-c OUT=$(abspath $@)
 
@@ -27,7 +27,7 @@ $(BIN)/rs_afxdp: FORCE
 # sudo, keeping the module and build caches out of root's ownership.
 #   make bench
 #   make bench IMPL=go_udp
-#   make bench IMPL="c_afxdp_cp c_afxdp_zc c_afxdp_su"
+#   make bench IMPL="c_afxdp_cp c_afxdp_zc"
 #   make bench IMPL="go_udp go_afxdp_zc"
 #   make bench IMPL=go_udp ARGS="-rates 1000,0 -profile profiles/mtu.json"
 IMPL ?=

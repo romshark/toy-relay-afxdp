@@ -43,8 +43,8 @@ run's offered load and date were not recorded. clang `-O2` is the fastest at
 
 ## Shared UMEM
 
-`-shared-umem` opens the transmit socket with `XDP_SHARED_UMEM` over the
-receive socket's mapping. The relay rewrites headers before the received
+The transmit socket opens with `XDP_SHARED_UMEM` over the receive socket's
+mapping. The relay rewrites headers before the received
 payload and submits the same frame to the egress NIC. Transmit completions
 return to the ingress fill ring.
 
@@ -53,16 +53,8 @@ kernel requires them for each device and queue. Its bind carries the owner's
 file descriptor and no copy-mode flag; it inherits zero-copy and
 need-wakeup from the UMEM.
 
-Unlimited offered load, CPU time per forwarded packet, from the dated run in
-the top-level [README](../README.md#results) (66 B measured twice, the rest
-once):
-
-| Frame | `c_afxdp_zc` | `c_afxdp_su` |
-| --- | --- | --- |
-| 66 B | 140-141 ns, 7.04-7.05 Mpps | 123 ns, 8.00-8.03 Mpps |
-| 128 B | 175 ns, 5.64 Mpps | 149 ns, 6.62 Mpps |
-| 1514 B | 850 ns, 1.17 Mpps | 838 ns, 1.19 Mpps |
-| Resident set | 36.5-36.6 MiB | 20.5-20.6 MiB |
+The top-level [README](../README.md#af_xdp-implementations) has the measured
+difference from one UMEM per socket.
 
 ## Implementation differences
 
@@ -88,20 +80,20 @@ next request consume the wrong response.
 
 ## Results
 
-The dated run in the top-level [README](../README.md#results), each relay in
-its registry deployment; 0-byte payloads (66-byte frames) measured twice, the
+The dated session in the top-level [README](../README.md#results), each relay
+in its registry deployment; 0-byte payloads (66-byte frames) measured twice, the
 rest once. Each cell is forwarded packets per second, loss where the load is
 below saturation, and CPU time per forwarded packet:
 
 | Payload | Offered | `go_afxdp_zc` | `c_afxdp_zc` |
 | --- | --- | --- | --- |
-| 0 B | 3400 Mbit/s, 4.73 Mpps | 4.72 Mpps, 0.07-0.16% loss, 195-200 ns | 4.72 Mpps, 0.05% loss, 150 ns |
-| 0 B | unlimited, 14.7-16.1 Mpps | 5.12-5.19 Mpps, 189-191 ns | 7.04-7.05 Mpps, 140-141 ns |
-| 62 B | 3400 Mbit/s, 2.80 Mpps | 2.80 Mpps, 0.07% loss, 247 ns | 2.80 Mpps, 0.05% loss, 179 ns |
-| 62 B | unlimited, 12.6 Mpps | 4.28 Mpps, 231 ns | 5.64 Mpps, 175 ns |
-| 1448 B | 12 Gbit/s, 976 kpps | 976 kpps, 0.02% loss, 974 ns | 975 kpps, 0.02% loss, 913 ns |
-| 1448 B | unlimited, 2.03 Mpps | 1.06 Mpps, 940 ns | 1.17 Mpps, 850 ns |
-| Resident set | | 39.5 MiB | 36.5-36.6 MiB |
+| 0 B | 3400 Mbit/s, 4.72-4.73 Mpps | 4.72 Mpps, 0.09-0.15% loss, 195-196 ns | 4.72 Mpps, 0.03-0.08% loss, 140-155 ns |
+| 0 B | unlimited, 14.1-14.3 Mpps | 5.35-5.36 Mpps, 183-184 ns | 7.70-7.71 Mpps, 128 ns |
+| 62 B | 3400 Mbit/s, 2.79-2.80 Mpps | 2.79 Mpps, 0.15% loss, 255 ns | 2.78 Mpps, 0.27% loss, 174 ns |
+| 62 B | unlimited, 12.6 Mpps | 4.35 Mpps, 226 ns | 6.11 Mpps, 157 ns |
+| 1448 B | 12 Gbit/s, 976 kpps | 976 kpps, 0.00% loss, 974 ns | 976 kpps, 0.00% loss, 918 ns |
+| 1448 B | unlimited, 2.03 Mpps | 1.06 Mpps, 940 ns | 1.12 Mpps, 886 ns |
+| Resident set | | 23.4 MiB | 20.4-20.5 MiB |
 
 Small packets spend most of their time on rings, parsing, frame construction,
 and HMAC setup. At the MTU, the SHA-256 pass dominates and the measured

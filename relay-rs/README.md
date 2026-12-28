@@ -43,7 +43,7 @@ backend reaches it.
 
 ## Shared UMEM
 
-With `-shared-umem`, the transmit socket binds over the receive socket's UMEM.
+The transmit socket binds over the receive socket's UMEM.
 The relay rewrites headers before the received payload and submits the same
 frame to the egress NIC. Transmit completions return to the ingress fill ring.
 
@@ -51,16 +51,8 @@ frame to the egress NIC. Transmit completions return to the ingress fill ring.
 completion, and required fill rings, but it does not own or map the UMEM.
 Frame access and TX metadata writes remain with the receiving `Socket`.
 
-Unlimited offered load, CPU time per forwarded packet, from the dated run in
-the top-level [README](../README.md#results) (66 B measured twice, the rest
-once):
-
-| Frame | `rs_afxdp_zc` | `rs_afxdp_su` |
-| --- | --- | --- |
-| 66 B | 137-140 ns, 7.11-7.26 Mpps | 119-121 ns, 7.81-8.31 Mpps |
-| 128 B | 159 ns, 6.24 Mpps | 143 ns, 6.92 Mpps |
-| 1514 B | 883 ns, 1.13 Mpps | 838 ns, 1.19 Mpps |
-| Resident set | 55.8-55.9 MiB | 48.7-48.8 MiB |
+The top-level [README](../README.md#af_xdp-implementations) has the measured
+difference from one UMEM per socket.
 
 ## Unsafe boundary
 
@@ -85,8 +77,7 @@ Other operations use safe wrappers:
   accounting above does not reach: the NIC writes received frames into it by
   DMA while the relay holds slices of it. That is sound because a slice only
   covers a frame the relay owns at that moment, one taken from the RX ring
-  and not yet returned or one taken from the TX freelist and not yet
-  submitted. The ring code keeps that discipline; the types do not express
+  and neither submitted nor returned to the fill ring. The ring code keeps that discipline; the types do not express
   it.
 - rustix provides AF_XDP socket options, bind, poll, send, and CPU affinity.
 - aya loads, attaches, and updates the XDP programs.
@@ -112,25 +103,24 @@ and SHA-NI intrinsics.
 
 ## Results
 
-The dated run in the top-level [README](../README.md#results), each relay in
-its registry deployment; 0-byte payloads (66-byte frames) measured twice, the
+The dated session in the top-level [README](../README.md#results), each relay
+in its registry deployment; 0-byte payloads (66-byte frames) measured twice, the
 rest once. Each cell is loss where the load is below saturation, forwarded
 packets per second at unlimited load, and CPU time per forwarded packet:
 
 | Payload | Offered | `go_afxdp_zc` | `c_afxdp_zc` | `rs_afxdp_zc` |
 | --- | --- | --- | --- | --- |
-| 0 B | 3400 Mbit/s, 4.73 Mpps | 0.07-0.16% loss, 195-200 ns | 0.05%, 150 ns | 0.01-0.07%, 147 ns |
-| 0 B | unlimited, 14.6-16.1 Mpps | 5.12-5.19 Mpps, 189-191 ns | 7.04-7.05 Mpps, 140-141 ns | 7.11-7.26 Mpps, 137-140 ns |
-| 62 B | 3400 Mbit/s, 2.80 Mpps | 0.07%, 247 ns | 0.05%, 179 ns | 0.01%, 169 ns |
-| 62 B | unlimited, 12.6 Mpps | 4.28 Mpps, 231 ns | 5.64 Mpps, 175 ns | 6.24 Mpps, 159 ns |
-| 1448 B | 12 Gbit/s, 976 kpps | 0.02%, 974 ns | 0.02%, 913 ns | 0.02%, 926 ns |
-| 1448 B | unlimited, 2.03 Mpps | 1.06 Mpps, 940 ns | 1.17 Mpps, 850 ns | 1.13 Mpps, 883 ns |
-| Resident set | | 39.5 MiB | 36.5-36.6 MiB | 55.8-55.9 MiB |
+| 0 B | 3400 Mbit/s, 4.72-4.73 Mpps | 0.09-0.15% loss, 195-196 ns | 0.03-0.08%, 140-155 ns | 0.03-0.04%, 136-137 ns |
+| 0 B | unlimited, 14.1-14.4 Mpps | 5.35-5.36 Mpps, 183-184 ns | 7.70-7.71 Mpps, 128 ns | 7.87-8.04 Mpps, 123 ns |
+| 62 B | 3400 Mbit/s, 2.78-2.80 Mpps | 0.15%, 255 ns | 0.27%, 174 ns | 0.08%, 165 ns |
+| 62 B | unlimited, 12.6 Mpps | 4.35 Mpps, 226 ns | 6.11 Mpps, 157 ns | 6.32 Mpps, 149 ns |
+| 1448 B | 12 Gbit/s, 975-976 kpps | 0.00%, 974 ns | 0.00%, 918 ns | 0.00%, 919 ns |
+| 1448 B | unlimited, 2.03 Mpps | 1.06 Mpps, 940 ns | 1.12 Mpps, 886 ns | 1.15 Mpps, 867 ns |
+| Resident set | | 23.4 MiB | 20.4-20.5 MiB | 48.7-48.8 MiB |
 
-At 66-byte frames Rust and C are within the run-to-run spread of each other.
-At 128 bytes, measured once, Rust used 9% less CPU per packet than C (159
-and 175 ns). At the MTU C used 4% less (850 and 883 ns), where the SHA-256
-pass dominates.
+At unlimited load Rust used 4% less CPU per packet than C at 66-byte frames,
+5% less at 128 bytes and 2% less at the MTU. The 128-byte and MTU rows were
+measured once.
 
 ## Testing
 

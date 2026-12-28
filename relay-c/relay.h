@@ -83,12 +83,9 @@ size_t builder_layout(struct builder *b, uint8_t *out, const uint8_t dst_ip[4],
  * for a NIC that will finish it: the CHECKSUM_PARTIAL contract. */
 void builder_finish_offload(struct builder *b, uint8_t *frame, size_t n);
 /* builder_finish_sum completes the UDP checksum from the payload's folded
- * ones-complement sum, as returned by csum_copy. */
+ * ones-complement sum, as returned by csum_sum. */
 void builder_finish_sum(struct builder *b, uint8_t *frame, size_t n, uint32_t paysum);
-/* csum_copy copies n bytes and returns their folded ones-complement sum: the
- * one walk over the payload, doing both jobs. */
-uint32_t csum_copy(uint8_t *dst, const uint8_t *src, size_t n);
-/* csum_sum is csum_copy without the copy, for a payload that does not move. */
+/* csum_sum returns the folded ones-complement sum of n bytes. */
 uint32_t csum_sum(const uint8_t *src, size_t n);
 
 /* The netdev helpers, in net.c. */
@@ -159,11 +156,13 @@ struct xsk {
 	uint32_t tx_md_len;     /* metadata headroom the kernel accepted, 16 or 0 */
 	bool zerocopy, csum_offload;
 	/* shared: this socket transmits out of another socket's UMEM, opened by
-	 * xsk_open_shared, and so does not own the mapping or hand out frames. */
+	 * xsk_open_shared, and so does not own the mapping. */
 	bool shared;
 	struct ring rx, tx, fq, cq;
-	uint64_t *free_frames;  /* TX freelist */
-	uint32_t nfree;
+	/* Frames xsk_submit reclaimed while the TX ring was full, which
+	 * xsk_completed hands out before new completions. */
+	uint64_t *reclaimed;
+	uint32_t nreclaimed;
 	/* Where the four ring mappings are, for xsk_close to unmap. Kept out
 	 * of struct ring, whose fields the dataplane reads every batch, so
 	 * those stay together. Closing the fd does not unmap them; the
@@ -174,15 +173,15 @@ struct xsk {
 
 struct xsk_config {
 	uint32_t queue, num_frames, frame_size, rx_size, tx_size, cq_size, batch;
-	bool tx_only, prefer_zerocopy;
+	bool prefer_zerocopy;
 	/* no_fallback makes a declined zero-copy bind an error, preventing a
 	 * zero-copy row from recording copy-mode results. */
 	bool no_fallback;
 };
 
-/* xsk_open opens, registers and binds a socket. A receiving socket's fill
- * ring holds frames [0, rx_size) before the bind, as afxdp.Open's does, so no
- * frame the XDP program redirects to it finds the ring empty. */
+/* xsk_open opens, registers and binds the receive socket, which owns the UMEM.
+ * Its fill ring holds frames [0, rx_size) before the bind, as afxdp.Open's
+ * does, so no frame the XDP program redirects to it finds the ring empty. */
 int xsk_open(struct xsk *s, struct xsk_config c, struct xdp_iface *x);
 /* xsk_open_shared binds a transmit-only socket over owner's UMEM. It inherits
  * mode and need-wakeup flags and registers per-device fill and completion rings.
@@ -193,12 +192,8 @@ void xsk_close(struct xsk *s);
 int xsk_wait(struct xsk *s, int timeout_ms);
 /* xsk_recv takes up to n descriptors from the RX ring. */
 uint32_t xsk_recv(struct xsk *s, struct xsk_desc *out, uint32_t n);
-/* xsk_release returns received frames to the fill ring. */
-void xsk_release(struct xsk *s, const struct xsk_desc *d, uint32_t n);
-/* xsk_next_frame pops a TX frame; returns its address or UINT64_MAX. The
- * writable bytes start at umem + addr + tx_md_len and run to the frame's end. */
-uint64_t xsk_next_frame(struct xsk *s);
-/* xsk_submit publishes a batch of frames, with checksum metadata if offload. */
+/* xsk_submit publishes a batch of frames, with checksum metadata if offload.
+ * Each address names the metadata headroom, tx_md_len bytes before the packet. */
 int xsk_submit(struct xsk *s, const uint64_t *addrs, const uint32_t *lens, uint32_t n,
 	       bool offload, uint16_t csum_start, uint16_t csum_offset);
 /* xsk_flush_tx commits the producer index and kicks the kernel if it asked. */
@@ -206,7 +201,7 @@ int xsk_flush_tx(struct xsk *s);
 /* xsk_completed returns base addresses completed by a shared TX socket,
  * including frames reclaimed while waiting for TX ring space. */
 uint32_t xsk_completed(struct xsk *s, uint64_t *out, uint32_t max);
-/* xsk_release_addrs is xsk_release for frames named by address alone. */
+/* xsk_release_addrs returns frames to the fill ring. */
 void xsk_release_addrs(struct xsk *s, const uint64_t *addrs, uint32_t n);
 
 struct xsk_stats {

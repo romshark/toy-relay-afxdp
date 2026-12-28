@@ -131,8 +131,6 @@ void builder_finish_sum(struct builder *b, uint8_t *frame, size_t n, uint32_t pa
 	put16(udp + 6, c ? c : 0xffff);
 }
 
-/* csum_sum is csum_copy without the copy: the same loop, the same answer, for
- * a relay whose payload is already where it has to be. */
 uint32_t csum_sum(const uint8_t *src, size_t n)
 {
 	uint64_t sum = 0, carries = 0;
@@ -157,42 +155,6 @@ uint32_t csum_sum(const uint8_t *src, size_t n)
 		tail += be16(src + i);
 	if (i < n)
 		tail += (uint32_t)src[i] << 8;
-	while (tail >> 16)
-		tail = (tail & 0xffff) + (tail >> 16);
-	return tail;
-}
-
-/* csum_copy combines copying with a big-endian ones-complement sum. */
-uint32_t csum_copy(uint8_t *dst, const uint8_t *src, size_t n)
-{
-	uint64_t sum = 0, carries = 0;
-	size_t i = 0;
-	for (; i + 8 <= n; i += 8) {
-		uint64_t v;
-		memcpy(&v, src + i, 8);
-		memcpy(dst + i, &v, 8);
-		v = __builtin_bswap64(v);
-		uint64_t s = sum + v;
-		carries += s < sum;
-		sum = s;
-	}
-	uint64_t s = sum + carries;
-	carries = s < sum;
-	sum = s;
-	sum = (sum >> 32) + (sum & 0xffffffffu) + carries;
-	sum = (sum >> 32) + (sum & 0xffffffffu);
-	sum = (sum >> 16) + (sum & 0xffff);
-	sum = (sum >> 16) + (sum & 0xffff);
-	uint32_t tail = (uint32_t)sum;
-	for (; i + 2 <= n; i += 2) {
-		dst[i] = src[i];
-		dst[i + 1] = src[i + 1];
-		tail += be16(src + i);
-	}
-	if (i < n) {
-		dst[i] = src[i];
-		tail += (uint32_t)src[i] << 8;
-	}
 	while (tail >> 16)
 		tail = (tail & 0xffff) + (tail >> 16);
 	return tail;

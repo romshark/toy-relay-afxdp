@@ -26,8 +26,8 @@ const (
 
 func (k EnvKind) Has(o EnvKind) bool { return k&o != 0 }
 
-// Params tells an implementation where to sit in the topology it is being
-// tested in. An implementation uses the fields it needs and ignores the rest.
+// Params tells an implementation where to sit in the topology it is being tested in.
+// An implementation uses the fields it needs and ignores the rest.
 type Params struct {
 	// ListenAddr is the "ip:port" to receive on.
 	ListenAddr string
@@ -57,8 +57,8 @@ type Impl struct {
 	// for an implementation that is not Go, the directory it lives in, for
 	// the messages.
 	Pkg string
-	// Build, when set, is the command that produces the binary at out, run
-	// from the repository root. Nil means `go build` of Pkg.
+	// Build, when set, is the command that produces the binary at out,
+	// run from the repository root. Nil means `go build` of Pkg.
 	Build func(out string) *exec.Cmd
 	// Envs is the set of environments this deployment can run in.
 	Envs EnvKind
@@ -76,21 +76,21 @@ type Impl struct {
 // rather than how fast, though it does pass the deployment's Args, so a relay
 // pinned by -cpu is still tested pinned.
 type Tuning struct {
-	// RelayCPU is the CPU the whole relay process is confined to, with
-	// taskset; negative leaves it free. A relay that takes -cpu also pins its
+	// RelayCPU is the CPU the whole relay process is confined to, with taskset;
+	// negative leaves it free. A relay that takes -cpu also pins its
 	// dataplane thread there, which under taskset is redundant and harmless;
 	// the point of confining the process is that its garbage collector and
 	// reporter cannot wander off and make "one core" mean one and a bit.
 	RelayCPU int
 	// InIRQCPU and OutIRQCPU are the CPUs the ingress and egress NICs'
-	// interrupts are steered to; negative leaves them where they are. They
-	// want to be two different physical cores, and neither the relay's.
+	// interrupts are steered to; negative leaves them where they are.
+	// They want to be two different physical cores, and neither the relay's.
 	// README.md's Deployments table has what each alternative measured.
 	InIRQCPU, OutIRQCPU int
-	// Governor is the cpufreq governor for every CPU during the sweep. The
-	// stock machine's here is powersave, which sounds like it ought to
-	// matter for a benchmark; measured, it did not, within what the runner
-	// can see. The knob stays for the next machine.
+	// Governor is the cpufreq governor for every CPU during the sweep.
+	// The stock machine's here is powersave, which sounds like it ought to
+	// matter for a benchmark; measured, it did not, within what the runner can see.
+	// The knob stays for the next machine.
 	Governor string
 	// RxRing and TxRing are the DUT NICs' descriptor ring depths; 0 leaves
 	// them as they are. 2048 and 4096 measured the same as the driver's
@@ -239,8 +239,7 @@ func nextHopArg(p Params) []string {
 
 // afxdpTable defines every measured AF_XDP mode. Each row passes -xdp-mode
 // explicitly so a zero-copy measurement cannot fall back to copy mode.
-// _cp selects copy mode, _zc zero-copy, and _su a shared UMEM. The _o rows
-// use the optimized Go signer.
+// _cp selects copy mode and _zc zero-copy. The _ozc row uses the optimized Go signer.
 var afxdpTable = []struct {
 	name string
 	pkg  string
@@ -248,15 +247,11 @@ var afxdpTable = []struct {
 }{
 	{"go_afxdp_cp", pkgGo, argsCopy},
 	{"go_afxdp_zc", pkgGo, argsZerocopy},
-	{"go_afxdp_su", pkgGo, argsShared},
 	{"go_afxdp_ozc", pkgGoOpt, argsZerocopy},
-	{"go_afxdp_osu", pkgGoOpt, argsShared},
 	{"c_afxdp_cp", pkgC, argsCopy},
 	{"c_afxdp_zc", pkgC, argsZerocopy},
-	{"c_afxdp_su", pkgC, argsShared},
 	{"rs_afxdp_cp", pkgRust, argsCopy},
 	{"rs_afxdp_zc", pkgRust, argsZerocopy},
-	{"rs_afxdp_su", pkgRust, argsShared},
 }
 
 const (
@@ -266,22 +261,20 @@ const (
 	pkgRust  = "relay-rs"
 )
 
-// The shared-UMEM rows carry -xdp-mode zerocopy too. It reaches only their
-// receive socket: the transmit socket binds with XDP_SHARED_UMEM and no mode
-// flag of its own, because the kernel refuses one there and applies the
-// UMEM's instead.
+// -xdp-mode reaches only the receive socket: the transmit socket binds with
+// XDP_SHARED_UMEM and no mode flag of its own, because the kernel refuses one
+// there and applies the UMEM's instead.
 var (
 	argsCopy     = []string{"-xdp-mode", "copy"}
 	argsZerocopy = []string{"-xdp-mode", "zerocopy"}
-	argsShared   = []string{"-xdp-mode", "zerocopy", "-shared-umem"}
 )
 
 // afxdpImpls converts [afxdpTable] into tuned, rig-only deployments.
 func afxdpImpls() []Impl {
 	impls := make([]Impl, 0, len(afxdpTable))
 	for _, row := range afxdpTable {
-		// The machine is the same for all three languages; only the Go rows
-		// have a runtime to tell anything.
+		// The machine is the same for all three languages;
+		// only the Go rows have a runtime to tell anything.
 		var build func(string) *exec.Cmd
 		tuning := &afxdpTunedGo
 		switch row.pkg {
@@ -319,7 +312,8 @@ func Find(name string) (Impl, error) {
 			return im, nil
 		}
 	}
-	return Impl{}, fmt.Errorf("no implementation named %q; have %s", name, strings.Join(Names(), ", "))
+	return Impl{}, fmt.Errorf("no implementation named %q; have %s",
+		name, strings.Join(Names(), ", "))
 }
 
 // Names lists every registered implementation.

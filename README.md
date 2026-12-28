@@ -32,10 +32,10 @@ The benchmarks focus on single-flow performance. RSS can spread different flows 
 | [cmd/go_udp/](cmd/go_udp/) | Allocation-free `net.UDPConn` baseline |
 | [cmd/go_udp_o/](cmd/go_udp_o/) | The same sockets, batched with `recvmmsg`/`sendmmsg` and `UDP_SEGMENT` |
 | [cmd/go_afpacket/](cmd/go_afpacket/) | AF_PACKET relay using mmap rings, checksum and segmentation on the NIC |
-| [cmd/go_afxdp/](cmd/go_afxdp/) | AF_XDP relay: the payload walked once, or with `-shared-umem` not copied at all |
+| [cmd/go_afxdp/](cmd/go_afxdp/) | AF_XDP relay: one UMEM shared by both sockets, the payload never copied |
 | [cmd/go_afxdp_o/](cmd/go_afxdp_o/) | The same relay with the HMAC unwrapped: Go's SHA-256 assembly driven directly, no `crypto/hmac` |
-| [relay-c/](relay-c/) | The same AF_XDP relay in C, for what the language costs; `-shared-umem` is its copy-free row |
-| [relay-rs/](relay-rs/) | The same AF_XDP relay in Rust, `unsafe` confined to the rings; `-shared-umem` likewise |
+| [relay-c/](relay-c/) | The same AF_XDP relay in C, for what the language costs |
+| [relay-rs/](relay-rs/) | The same AF_XDP relay in Rust, `unsafe` confined to the rings |
 | [cmd/run/](cmd/run/) | Benchmark driver |
 | [cmd/perfstat/](cmd/perfstat/) | Hardware counters, topdown and symbol profiles per forwarded packet, as a Markdown report |
 | [acceptance/](acceptance/) | Shared conformance tests |
@@ -151,9 +151,9 @@ C relay uses clang where available with `-O2 -march=native`.
 
 ## Deployment requirements
 
-Four AF_XDP relays produce eleven deployment rows. `_cp` selects copy mode,
-`_zc` selects zero-copy, and `_su` selects zero-copy with one UMEM shared by
-both sockets. `go_afxdp_o` uses `_ozc` and `_osu` for its two rows.
+Four AF_XDP relays produce seven deployment rows. `_cp` selects copy mode and
+`_zc` selects zero-copy. `go_afxdp_o` has one row, `go_afxdp_ozc`. In every row
+both sockets share the receive socket's UMEM.
 
 Every measured row passes `-xdp-mode` explicitly. Zero-copy rows fail when the
 driver declines zero-copy, which prevents copy-mode results from appearing
@@ -167,17 +167,13 @@ Runtime requirements only, one row per deployment. The capabilities column is wh
 | `go_udp` | none | any Unix | any | none; loopback will do | - |
 | `go_udp_o` | none | Linux 3.0+ | any | none; loopback will do | - |
 | `go_afpacket` | `NET_RAW`, `NET_ADMIN` | Linux 3.2+ | any | any NIC | `nft` |
-| `go_afxdp_cp` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.4+ | XDP | one NIC queue | `ethtool` |
-| `go_afxdp_zc` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.4+ | XDP, zero-copy | one NIC queue | `ethtool` |
-| `go_afxdp_su` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.10+ | XDP, zero-copy | two NICs, agreeing on mode | `ethtool` |
-| `go_afxdp_ozc` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.4+ | XDP, zero-copy | one NIC queue | `ethtool` |
-| `go_afxdp_osu` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.10+ | XDP, zero-copy | two NICs, agreeing on mode | `ethtool` |
-| `c_afxdp_cp` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.4+ | XDP | one NIC queue | - |
-| `c_afxdp_zc` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.4+ | XDP, zero-copy | one NIC queue | - |
-| `c_afxdp_su` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.10+ | XDP, zero-copy | two NICs, agreeing on mode | - |
-| `rs_afxdp_cp` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.4+ | XDP | one NIC queue | `ethtool` |
-| `rs_afxdp_zc` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.4+ | XDP, zero-copy | one NIC queue | `ethtool` |
-| `rs_afxdp_su` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.10+ | XDP, zero-copy | two NICs, agreeing on mode | `ethtool` |
+| `go_afxdp_cp` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.10+ | XDP | two NICs | `ethtool` |
+| `go_afxdp_zc` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.10+ | XDP, zero-copy | two NICs, agreeing on mode | `ethtool` |
+| `go_afxdp_ozc` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.10+ | XDP, zero-copy | two NICs, agreeing on mode | `ethtool` |
+| `c_afxdp_cp` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.10+ | XDP | two NICs | - |
+| `c_afxdp_zc` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.10+ | XDP, zero-copy | two NICs, agreeing on mode | - |
+| `rs_afxdp_cp` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.10+ | XDP | two NICs | `ethtool` |
+| `rs_afxdp_zc` | `NET_RAW`, `NET_ADMIN`, `BPF` | Linux 5.10+ | XDP, zero-copy | two NICs, agreeing on mode | `ethtool` |
 
 What each capability is for:
 
@@ -193,8 +189,7 @@ Where the kernel versions come from, and what is wanted rather than required:
 - **`go_udp`** is `net.UDPConn` and nothing else. It cross-compiles for macOS and the BSDs; only the statistics reporter stops it building for Windows.
 - **`go_udp_o`** needs `sendmmsg` (Linux 3.0; `recvmmsg` is 2.6.33). `UDP_SEGMENT` (4.18) and `UDP_GRO` (5.0) are probed at startup and done without when absent. The banner says so, and what is lost is the merged sends, not correctness.
 - **`go_afpacket`** needs `TPACKET_V3` (3.2) for the receive ring and `PACKET_VNET_HDR` (2.6.35) for the transmit one. The merged sends it does by default also need `VIRTIO_NET_HDR_GSO_UDP_L4`, which is Linux 6.3; `-gso=false` runs without them below that.
-- **The AF_XDP rows** are 5.4 rather than AF_XDP's own 4.18 because they always bind with `XDP_USE_NEED_WAKEUP`, which arrived in 5.4 and which `xsk_bind` rejects as an unknown flag before that.
-- **The `_su` and `_osu` rows** are 5.10 because that is where `xp_assign_dev_shared` arrived: `XDP_SHARED_UMEM` across two devices rather than one. Their transmit socket binds with no mode flag of its own, since the kernel refuses one there and applies the UMEM's instead, so the two NICs have to agree: a zero-copy receive socket and an egress device that cannot do zero-copy is a failed bind, not a fall back to copy mode. Both ports of this rig are the same card. It also means `-xdp-mode zerocopy` reaches only their receive socket; the transmit side inherits, and `XDP_OPTIONS` is read after the bind rather than assumed.
+- **The AF_XDP rows** are 5.10 rather than AF_XDP's own 4.18 because that is where `xp_assign_dev_shared` arrived: `XDP_SHARED_UMEM` across two devices rather than one. The transmit socket binds with no mode flag of its own, since the kernel refuses one there and applies the UMEM's instead, so the two NICs have to agree: a zero-copy receive socket and an egress device that cannot do zero-copy is a failed bind, not a fall back to copy mode, under `-xdp-mode auto` too. `-xdp-mode copy` runs on such a pair. Both ports of this rig are the same card. It also means `-xdp-mode zerocopy` reaches only the receive socket; the transmit side inherits, and `XDP_OPTIONS` is read after the bind rather than assumed.
 - **Zero-copy** is required by every AF_XDP row but the `_cp` ones, which ask for copy mode and so need nothing of the driver beyond XDP. `-xdp-mode zerocopy` makes a driver's refusal a failed bind, so a row cannot quietly measure copy mode under a zero-copy name; `-xdp-mode auto`, the binaries' default and no row's, falls back on the errnos drivers use to decline and says in the banner which it got. On this mlx5 zero-copy also needs an XDP program on the *egress* device, which the relays attach themselves.
 - **Checksum offload** needs `struct xsk_tx_metadata` and the netdev-netlink feature query, both Linux 6.8, and a NIC that advertises it; without either the checksum is computed on the CPU. **Huge pages** are tried for the UMEM and ordinary pages used when there are none.
 
@@ -289,29 +284,27 @@ within one run because machine state changes absolute results. Each relay uses
 one worker and one core.
 
 The AF_XDP tables here and in [relay-c/](relay-c/README.md) and
-[relay-rs/](relay-rs/README.md) are one run of `cmd/run` on the quiet rig,
-2026-09-23 20:22 to 20:30, 5 s per rate, every row in its registry
-deployment. The 66-byte rows were measured twice in that run. Between the two
-passes, CPU time per packet at unlimited load repeated within 2.2% and
-forwarded packets within 2.1%, except `rs_afxdp_su` at 6.4% (7.81 and 8.31
-Mpps); at 3400 Mbit/s CPU time per packet repeated within 8.3%. That is the
-run-to-run spread the comparisons below are read against. The 128-byte and
-MTU rows were measured once. [perfstat.md](perfstat.md), taken the same day,
-has the hardware counters behind the 66-byte rows.
+[relay-rs/](relay-rs/README.md) are one session of `cmd/run` on the quiet rig,
+2026-12-28 12:48 to 12:53, 5 s per rate, every row in its registry
+deployment. The 66-byte rows were measured twice in that session. Between the
+two passes, CPU time per packet at unlimited load repeated within 1 ns and
+forwarded packets within 2.2%; at 3400 Mbit/s CPU time per packet repeated
+within 11% (`c_afxdp_zc`, 140 and 155 ns). That is the run-to-run spread the
+comparisons below are read against. The 128-byte and MTU rows were measured
+once.
 
 ### Relay designs
 
-128-byte frames, `cmd/run` on the quiet rig, 2026-09-23 20:31 to 20:33, 5 s
-per rate, measured once. Each entry is forwarded packets per second followed
-by CPU time per forwarded packet:
+128-byte frames, the last part of the same session, measured once. Each entry
+is forwarded packets per second followed by CPU time per forwarded packet:
 
 | Offered | `go_udp` | `go_afpacket` | `go_afxdp_zc` |
 | --- | --- | --- | --- |
-| 300 Mbit/s, 246 kpps | 246 kpps / 2976 ns | 247 kpps / 275 ns | 245 kpps / 482 ns |
-| 600 Mbit/s, 494 kpps | 380 kpps / 2647 ns | 494 kpps / 271 ns | 493 kpps / 344 ns |
-| 1000 Mbit/s, 816-823 kpps | 365 kpps / 2763 ns | 816 kpps / 260 ns | 823 kpps / 297 ns |
-| 2000 Mbit/s, 1.64 Mpps | 356 kpps / 2829 ns | 1.64 Mpps / 261 ns | 1.64 Mpps / 269 ns |
-| Unlimited, 12.6 Mpps | 335 kpps / 3007 ns | 3.79 Mpps / 259 ns | 4.24 Mpps / 232 ns |
+| 300 Mbit/s, 247 kpps | 247 kpps / 3006 ns | 247 kpps / 275 ns | 247 kpps / 494 ns |
+| 600 Mbit/s, 493-494 kpps | 373 kpps / 2697 ns | 493 kpps / 255 ns | 494 kpps / 365 ns |
+| 1000 Mbit/s, 822-823 kpps | 363 kpps / 2769 ns | 822 kpps / 275 ns | 823 kpps / 306 ns |
+| 2000 Mbit/s, 1.64-1.65 Mpps | 348 kpps / 2905 ns | 1.65 Mpps / 300 ns | 1.64 Mpps / 269 ns |
+| Unlimited, 12.6 Mpps | 309 kpps / 3266 ns | 3.84 Mpps / 247 ns | 4.35 Mpps / 226 ns |
 
 CPU time is the relay process's own, user and system. Kernel work done in
 softirq on the interrupt CPUs is not in it for any row, and the three designs
@@ -325,22 +318,32 @@ UMEM in zero-copy mode.
 
 ### AF_XDP implementations
 
-Unlimited 66-byte traffic, both passes of the dated run; each cell is CPU
-time per forwarded packet and forwarded packets per second:
+Unlimited 66-byte traffic, both passes of the dated session:
+
+| Relay | CPU per forwarded packet | Forwarded |
+| --- | --- | --- |
+| `go_afxdp_zc` | 183-184 ns | 5.35-5.36 Mpps |
+| `go_afxdp_ozc` | 133 ns | 7.40-7.41 Mpps |
+| `c_afxdp_zc` | 128 ns | 7.70-7.71 Mpps |
+| `rs_afxdp_zc` | 123 ns | 7.87-8.04 Mpps |
+
+Both sockets share one UMEM, and the relay transmits a received frame without
+copying its payload. Up to commit `65af28f` the `_zc` rows used one UMEM per
+socket and copied each payload between them, and `_su` rows shared one. `_zc`
+results from before that change are not comparable with these. Both designs in
+one run, 2026-09-23, unlimited 66-byte traffic:
 
 | Language | Separate UMEMs | Shared UMEM | Difference |
 | --- | --- | --- | --- |
-| Go (`go_afxdp_ozc`, `go_afxdp_osu`) | 139-140 ns, 7.08-7.09 Mpps | 125-126 ns, 7.84 Mpps | 14 ns |
-| C (`c_afxdp_zc`, `c_afxdp_su`) | 140-141 ns, 7.04-7.05 Mpps | 123 ns, 8.00-8.03 Mpps | 17-18 ns |
-| Rust (`rs_afxdp_zc`, `rs_afxdp_su`) | 137-140 ns, 7.11-7.26 Mpps | 119-121 ns, 7.81-8.31 Mpps | 16-21 ns |
+| Go, `go_afxdp_o` | 139-140 ns, 7.08-7.09 Mpps | 125-126 ns, 7.84 Mpps | 14 ns |
+| C | 140-141 ns, 7.04-7.05 Mpps | 123 ns, 8.00-8.03 Mpps | 17-18 ns |
+| Rust | 137-140 ns, 7.11-7.26 Mpps | 119-121 ns, 7.81-8.31 Mpps | 16-21 ns |
 
-Shared UMEM removes the payload copy between ingress and egress sockets, and
-saved 14 to 21 ns per packet. With separate UMEMs the three languages are
-within 4 ns of each other (137 to 141 ns), inside the run-to-run spread. With
-a shared UMEM Go is 2 to 3 ns behind C and 4 to 7 ns behind Rust.
+The separate design also held up to 4096 forwarded packets in the TX ring until
+more traffic arrived, and dropped them at exit.
 
 `go_afxdp_o` replaces `crypto/hmac` with `fastsigner.Signer` ([wire/fastsigner/](wire/fastsigner/)), which is experimental and says so. At 66-byte frames,
-the change reduced the Go relay from 2,112 instructions and 768 cycles per
+on 2026-09-23 and with separate UMEMs, the change reduced the Go relay from 2,112 instructions and 768 cycles per
 packet to 1,178 instructions and 566 cycles (`go_afxdp_zc` against
 `go_afxdp_ozc` in [perfstat.md](perfstat.md), which contains the counter and
 symbol breakdown).

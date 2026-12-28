@@ -2,18 +2,12 @@
 
 use std::net::SocketAddrV4;
 
-use crate::wire;
-
 pub const ETH_LEN: usize = 14;
 pub const IP_LEN: usize = 20;
 pub const UDP_LEN: usize = 8;
 
 /// Everything in front of the checked datagram.
 pub const HEADER_LEN: usize = ETH_LEN + IP_LEN + UDP_LEN;
-
-/// The largest frame a relay has to hold: a full packet plus the headers
-/// around it.
-pub const MAX_FRAME: usize = HEADER_LEN + wire::MAX_PACKET;
 
 /// Checksum offload offsets, for handing the UDP checksum to the NIC through
 /// `AF_XDP` TX metadata: where the NIC starts summing, from the start of the
@@ -189,7 +183,7 @@ impl Builder {
     }
 
     /// Completes the UDP checksum from the payload's folded ones-complement
-    /// sum, as [`copy_checksum`] returns it, so the payload is never read again.
+    /// sum, as [`sum`] returns it, so the payload is never read again.
     pub fn finish_sum(&self, frame: &mut [u8], laid: &Laid, payload_sum: u32) {
         if !self.csum {
             return;
@@ -231,45 +225,6 @@ impl Builder {
     }
 }
 
-/// Copies `src` to `dst` and returns its folded ones-complement sum.
-pub fn copy_checksum(dst: &mut [u8], src: &[u8]) -> u32 {
-    let dst = &mut dst[..src.len()];
-    let (words, tail) = src.as_chunks::<8>();
-    let (dwords, dtail) = dst.as_chunks_mut::<8>();
-
-    let mut sum: u64 = 0;
-    let mut carries: u64 = 0;
-    for (d, s) in dwords.iter_mut().zip(words) {
-        *d = *s;
-        let (next, carry) = sum.overflowing_add(u64::from_be_bytes(*s));
-        sum = next;
-        carries += u64::from(carry);
-    }
-    let (next, carry) = sum.overflowing_add(carries);
-    sum = next;
-    carries = u64::from(carry);
-
-    // Fold to 16 bits, carries included, before the tail adds to it.
-    sum = (sum >> 32) + (sum & 0xffff_ffff) + carries;
-    sum = (sum >> 32) + (sum & 0xffff_ffff);
-    sum = (sum >> 16) + (sum & 0xffff);
-    sum = (sum >> 16) + (sum & 0xffff);
-    // The four folds leave at most 17 bits, so the tail cannot overflow u32.
-    let mut total = sum as u32;
-
-    let (pairs, odd) = tail.as_chunks::<2>();
-    let (dpairs, dodd) = dtail.as_chunks_mut::<2>();
-    for (d, s) in dpairs.iter_mut().zip(pairs) {
-        *d = *s;
-        total += u32::from(u16::from_be_bytes(*s));
-    }
-    if let (Some(&b), Some(d)) = (odd.first(), dodd.first_mut()) {
-        *d = b;
-        total += u32::from(b) << 8;
-    }
-    u32::from(fold(total))
-}
-
 /// The part of the UDP checksum that is not in the datagram.
 fn pseudo_header(src: [u8; 4], dst: [u8; 4], udp_len: usize) -> u32 {
     [src, dst]
@@ -280,9 +235,7 @@ fn pseudo_header(src: [u8; 4], dst: [u8; 4], udp_len: usize) -> u32 {
         + udp_len as u32
 }
 
-/// The folded ones-complement sum of `b`: what [`copy_checksum`] returns, for
-/// a relay whose payload already sits where it has to be and so has nothing to
-/// copy. [`Builder::finish_sum`] takes it the same way.
+/// The folded ones-complement sum of `b`, as [`Builder::finish_sum`] takes it.
 pub fn sum(b: &[u8]) -> u32 {
     u32::from(fold(words(b)))
 }
@@ -329,6 +282,11 @@ fn udp_checksum(src: [u8; 4], dst: [u8; 4], udp: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire;
+
+    /// The largest frame a relay handles: a full packet plus the headers
+    /// around it.
+    const MAX_FRAME: usize = HEADER_LEN + wire::MAX_PACKET;
 
     const SRC_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
     const DST_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 2];
@@ -491,11 +449,10 @@ mod tests {
         );
     }
 
-    /// The fused path has to produce byte-identical frames to the plain one,
-    /// at every length up to the MTU: the word loop, its tail and the odd
-    /// trailing byte are three separate opportunities to be wrong.
+    /// The one-walk path has to produce byte-identical frames to the plain one,
+    /// at every length up to the MTU, odd ones included.
     #[test]
-    fn fused_matches_build() {
+    fn finish_sum_matches_build() {
         let mut plain = builder(true);
         let mut fused = builder(true);
         let mut want = [0u8; MAX_FRAME];
@@ -506,7 +463,8 @@ mod tests {
             // are asked for the same packet the same number of times.
             let wn = plain.build(&mut want, DST_IP, DST_PORT, &payload);
             let (laid, body) = fused.layout(&mut got, DST_IP, DST_PORT, n);
-            let sum = copy_checksum(body, &payload);
+            body.copy_from_slice(&payload);
+            let sum = sum(body);
             fused.finish_sum(&mut got, &laid, sum);
             let gn = laid.len;
             assert_eq!(gn, wn);
@@ -557,7 +515,8 @@ mod tests {
         for finish in [0, 1, 2] {
             let mut b = builder(false);
             let (laid, body) = b.layout(&mut out, DST_IP, DST_PORT, payload.len());
-            let sum = copy_checksum(body, &payload);
+            body.copy_from_slice(&payload);
+            let sum = sum(body);
             match finish {
                 0 => b.finish_sum(&mut out, &laid, sum),
                 1 => b.finish_offload(&mut out, &laid),
@@ -567,15 +526,12 @@ mod tests {
         }
     }
 
-    /// `copy_checksum` must move the bytes as well as sum them.
+    /// `sum` against the checksum of the same bytes at boundary lengths.
     #[test]
-    fn copy_checksum_copies_and_sums() {
+    fn sum_matches_checksum() {
         for n in [0, 1, 2, 7, 8, 9, 15, 16, 17, 1447, 1448] {
             let src = noise(n, 7);
-            let mut dst = vec![0u8; n];
-            let sum = copy_checksum(&mut dst, &src);
-            assert_eq!(dst, src, "length {n}: the bytes were not copied");
-            assert_eq!(!(sum as u16), checksum(&src, 0), "length {n}: sums differ");
+            assert_eq!(!(sum(&src) as u16), checksum(&src, 0), "length {n}");
         }
     }
 }
