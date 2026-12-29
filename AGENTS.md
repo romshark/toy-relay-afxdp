@@ -1,12 +1,12 @@
 # Repository
 
-This repository compares the same UDP relay implemented in Go, C and Rust on one core and 25 GbE hardware. Every implementation must accept the same packet format, pass the same conformance suite and report the same counters.
+This repository compares the same UDP relay implemented in Go, C, Rust and Zig on one core and 25 GbE hardware. Every implementation must accept the same packet format, pass the same conformance suite and report the same counters.
 
 Preserve comparability and readability. A faster implementation is not useful if it changes protocol behavior or obscures the forwarding path.
 
 # Architecture
 
-- `wire/` defines the packet format and MAC. Mirror protocol changes in `relay-c/` and `relay-rs/` in the same change.
+- `wire/` defines the packet format and MAC. Mirror protocol changes in `relay-c/`, `relay-rs/` and `relay-zig/` in the same change.
 - `wire/fastsigner/` is experimental and belongs only to `cmd/go_afxdp_o/`.
 - `internal/impls/` is the shared deployment registry for benchmarks and acceptance tests.
 - Put rig constants in `internal/rig/` and keep them consistent with `scripts/topology.sh`.
@@ -21,6 +21,7 @@ Preserve comparability and readability. A faster implementation is not useful if
 - Prefer table-driven tests. Use case names as map keys when test order should vary.
 - Follow the kernel-style C conventions enforced by `relay-c/.clang-tidy`.
 - Do not add Rust `unsafe` outside `relay-rs/src/xsk/ring.rs`. Explain the need before changing the existing unsafe code.
+- Format Zig with `zig fmt`. Target Zig 0.17.1. A version change updates `relay-zig/build.zig.zon`, `relay-zig/Makefile`, `.github/workflows/ci.yml` and the READMEs together.
 - Prefer the standard library. Propose a new direct dependency before adding it, including what it replaces and its transitive cost.
 - After changing `go.mod`, run `go mod tidy` and `make test`.
 
@@ -37,8 +38,8 @@ Change the source and regenerate these files; do not edit them directly:
 Use the top-level Makefile:
 
 - `make`: build all implementations into `bin/`.
-- `make test`: run Go, C and Rust tests.
-- `make lint`: lint all three languages.
+- `make test`: run Go, C, Rust and Zig tests.
+- `make lint`: lint all four languages.
 - `make acceptance`: run conformance tests; requires root and the rig.
 - `make bench`: run benchmarks; requires root and the rig.
 - `make pgo`: regenerate PGO profiles; requires root and the rig.
@@ -145,7 +146,7 @@ Form:
 - Plain sentences, present tense, within the line limit.
 - Go doc comments on exported names start with the name. This is the one place where repeating the name is required.
 - Put the comment above the code, not after it. Comments after the code are for short notes on struct fields, enum values and table-test rows.
-- Reference other code with Go doc links in square brackets: `[Parse]`, `[Signer.Verify]`, `[github.com/romshark/toy-relay-afxdp/wire.Header]`. C and Rust have no doc links: name the symbol and the file it's in, and keep the name unique enough to grep.
+- Reference other code with Go doc links in square brackets: `[Parse]`, `[Signer.Verify]`, `[github.com/romshark/toy-relay-afxdp/wire.Header]`. C, Rust and Zig have no doc links: name the symbol and the file it's in, and keep the name unique enough to grep.
 - A doc comment on a symbol says what the symbol does: `// Close ends the open requests and is safe to call repeatedly.`
 - A doc comment on a test explains what scenario is tested: `// TestCloseIdempotent tests that repeated Close calls all return nil.`
 
@@ -197,7 +198,7 @@ test: Add tests for funcFoo <- drop
 refactor: Use funcFoo everywhere <- drop
 test: Add benchmark to test funcFoo against funcBar <- drop
 ```
-- A change that makes the three implementations disagree is not allowed to land alone. Say in the body which of Go, C and Rust moved and that the acceptance suite was run, or that it was not and why.
+- A change that makes the implementations disagree is not allowed to land alone. Say in the body which of Go, C, Rust and Zig moved and that the acceptance suite was run, or that it was not and why.
 - No tool attribution or `Co-Authored-By` trailers.
 
 Bad:

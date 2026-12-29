@@ -4,7 +4,7 @@ BIN := bin
 COMMANDS := loadgen go_udp go_udp_o go_afpacket go_afxdp go_afxdp_o run perfstat
 
 .PHONY: all
-all: $(COMMANDS:%=$(BIN)/%) $(BIN)/c_afxdp $(BIN)/rs_afxdp
+all: $(COMMANDS:%=$(BIN)/%) $(BIN)/c_afxdp $(BIN)/rs_afxdp $(BIN)/zig_afxdp
 
 $(BIN)/%: FORCE
 	@mkdir -p $(BIN)
@@ -20,6 +20,11 @@ $(BIN)/c_afxdp: FORCE
 # ~/.cargo/bin and nowhere on PATH; the Makefile there looks for it.
 $(BIN)/rs_afxdp: FORCE
 	@$(MAKE) -s -C relay-rs OUT=$(abspath $@)
+
+# And the Zig relay; see relay-zig/. It needs Zig 0.17.1, which the Makefile
+# there looks for in ~/.local/opt/zig-0.17.1 before PATH, and libbpf.
+$(BIN)/zig_afxdp: FORCE
+	@$(MAKE) -s -C relay-zig OUT=$(abspath $@)
 
 # Benchmark relay implementations on the rig. With no IMPL it sweeps every
 # implementation the rig can host, in registry order. Needs root for
@@ -52,6 +57,7 @@ test:
 	$(GO) test ./...
 	@$(MAKE) -s -C relay-c test
 	@$(MAKE) -s -C relay-rs test
+	@$(MAKE) -s -C relay-zig test
 
 # The rig half of the acceptance suite needs root, for setns and for
 # `ip netns exec`. Build the test binary as the invoking user and run only that
@@ -71,6 +77,8 @@ acceptance:
 #         its own because it moves faster than golangci-lint vendors it
 #   C     clang and gcc at -Werror, clang-tidy, cppcheck; see relay-c/.clang-tidy
 #   Rust  cargo fmt --check and clippy -D warnings
+#   Zig   zig fmt --check --ast-check; the compiler itself refuses unused
+#         locals, shadowing and discarded errors
 #
 # The two Go tools are installed with `go install`, so they are built against
 # whichever toolchain is on PATH; a golangci-lint built by an older Go refuses
@@ -83,7 +91,7 @@ GOLANGCI ?= golangci-lint
 STATICCHECK ?= staticcheck
 
 .PHONY: lint
-lint: lint-go lint-c lint-rust
+lint: lint-go lint-c lint-rust lint-zig
 
 .PHONY: lint-go
 lint-go:
@@ -101,6 +109,10 @@ lint-c:
 .PHONY: lint-rust
 lint-rust:
 	@$(MAKE) -s -C relay-rs lint
+
+.PHONY: lint-zig
+lint-zig:
+	@$(MAKE) -s -C relay-zig lint
 
 # The Go linters, built against the toolchain in $(GO). clang-tidy and cppcheck
 # are distribution packages: apt install clang-tidy cppcheck.

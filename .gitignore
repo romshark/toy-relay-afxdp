@@ -12,6 +12,8 @@
 *.pcapng
 
 /relay-rs/target/
+/relay-zig/.zig-cache/
+/relay-zig/zig-out/
 
 # Written per translation unit by `clang --analyze` run by hand.
 # `make -C relay-c lint` does not write them.
