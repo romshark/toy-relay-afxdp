@@ -32,9 +32,9 @@ const (
 // Parse returns the checked datagram from an unfragmented IPv4 UDP frame
 // addressed to ip:port. It reports false for every other frame.
 //
-// Parse reads neither the IP header checksum nor the UDP checksum. The MAC
-// covers every byte of the checked datagram that a relay forwards, and
-// verifying either checksum costs a pass over the header or the payload on
+// Parse reads neither the IP header checksum nor the UDP checksum.
+// The MAC covers every byte of the checked datagram that a relay forwards,
+// and verifying either checksum costs a pass over the header or the payload on
 // every packet. The socket relays differ here: the kernel drops a datagram
 // whose IP header checksum or non-zero UDP checksum is wrong before it
 // reaches their socket, so such a packet is forwarded by go_afpacket and
@@ -267,10 +267,26 @@ func pseudoHeader(src, dst [4]byte, udpLen int) uint32 {
 // Sum is the ones-complement sum of b folded into 16 bits: what [CopyChecksum] returns,
 // for a caller whose payload already sits where it has to be and so
 // has nothing to copy. [Builder.FinishSum] takes it the same way.
-func Sum(b []byte) uint32 { return uint32(fold(sumWords(b))) }
+func Sum(b []byte) uint32 {
+	var sum, carries uint64
+	for len(b) >= 8 {
+		var c uint64
+		sum, c = bits.Add64(sum, binary.BigEndian.Uint64(b), 0)
+		carries += c
+		b = b[8:]
+	}
+	sum, c := bits.Add64(sum, carries, 0)
 
-// checksum is the internet checksum (RFC 1071) over b, seeded with seed. The
-// field it will land in must be zero on entry.
+	// Fold to 17 bits, carries included, before the tail adds to it.
+	sum = sum>>32 + sum&0xffffffff + c
+	sum = sum>>32 + sum&0xffffffff
+	sum = sum>>16 + sum&0xffff
+	sum = sum>>16 + sum&0xffff
+	return uint32(fold(uint32(sum) + sumWords(b)))
+}
+
+// checksum is the internet checksum (RFC 1071) over b, seeded with seed.
+// The field it will land in must be zero on entry.
 func checksum(b []byte, seed uint32) uint16 {
 	return ^fold(seed + sumWords(b))
 }

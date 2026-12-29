@@ -8,7 +8,9 @@ import (
 	"github.com/romshark/toy-relay-afxdp/wire"
 )
 
-// These benchmarks compare AF_XDP payload passes with two 16 MiB UMEMs.
+// These benchmarks measure the AF_XDP payload passes over a 16 MiB UMEM.
+// The relay writes the new headers into the received frame. The benchmarks write
+// them to a second arena, which keeps the input valid for the next cycle.
 // Cycling all frames avoids an L1-resident result that does not model NIC DMA.
 const (
 	benchFrames    = 8192
@@ -53,26 +55,8 @@ func (a *arena) fill(tb testing.TB, signer *wire.Signer, payloadLen int) {
 // relay is bound by per-packet work, and the MTU, where it is bound by bytes.
 var benchPayloads = []int{86, 1448}
 
-// BenchmarkRelayAfxdp measures separate MAC, copy, and checksum passes.
-func BenchmarkRelayAfxdp(b *testing.B) {
-	forEachPayload(b, func(
-		b *testing.B, rx, tx *arena, signer *wire.Signer, build *Builder,
-	) {
-		for i := 0; b.Loop(); i++ {
-			pkt, ok := Parse(rx.frame(i), dst.Addr().As4(), dst.Port())
-			if !ok {
-				b.Fatal("Parse rejected a frame the builder wrote")
-			}
-			if !signer.Verify(pkt) {
-				b.Fatal("MAC did not verify")
-			}
-			build.Build(tx.frame(i), dst, wire.Payload(pkt))
-		}
-	})
-}
-
-// BenchmarkRelayAfxdpOptSoftware measures a MAC pass plus fused copy and checksum.
-func BenchmarkRelayAfxdpOptSoftware(b *testing.B) {
+// BenchmarkRelayAfxdpSoftware measures a MAC pass plus a checksum pass.
+func BenchmarkRelayAfxdpSoftware(b *testing.B) {
 	forEachPayload(b, func(
 		b *testing.B, rx, tx *arena, signer *wire.Signer, build *Builder,
 	) {
@@ -86,14 +70,14 @@ func BenchmarkRelayAfxdpOptSoftware(b *testing.B) {
 			}
 			payload := wire.Payload(pkt)
 			out := tx.frame(i)
-			l, body := build.Layout(out, dst.Addr().As4(), dst.Port(), len(payload))
-			build.FinishSum(out[:l.Len], l, CopyChecksum(body, payload))
+			l, _ := build.Layout(out, dst.Addr().As4(), dst.Port(), len(payload))
+			build.FinishSum(out[:l.Len], l, Sum(payload))
 		}
 	})
 }
 
-// BenchmarkRelayAfxdpOptOffload measures a MAC pass plus copy with NIC checksum.
-func BenchmarkRelayAfxdpOptOffload(b *testing.B) {
+// BenchmarkRelayAfxdpOffload measures a MAC pass with the checksum on the NIC.
+func BenchmarkRelayAfxdpOffload(b *testing.B) {
 	forEachPayload(b, func(
 		b *testing.B, rx, tx *arena, signer *wire.Signer, build *Builder,
 	) {
@@ -107,8 +91,7 @@ func BenchmarkRelayAfxdpOptOffload(b *testing.B) {
 			}
 			payload := wire.Payload(pkt)
 			out := tx.frame(i)
-			l, body := build.Layout(out, dst.Addr().As4(), dst.Port(), len(payload))
-			copy(body, payload)
+			l, _ := build.Layout(out, dst.Addr().As4(), dst.Port(), len(payload))
 			build.FinishOffload(out[:l.Len], l)
 		}
 	})

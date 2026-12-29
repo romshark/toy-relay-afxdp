@@ -69,12 +69,6 @@ pub fn parse_header(pkt: &[u8]) -> Result<Header, HeaderError> {
     })
 }
 
-/// The payload of a packet whose header has been parsed,
-/// so that it is at least [`HEADER_LEN`] long.
-pub fn payload(pkt: &[u8]) -> &[u8] {
-    &pkt[HEADER_LEN..]
-}
-
 /// HMAC-SHA256 with the key absorbed once: the inner and outer states are
 /// computed here, and a packet costs two state copies and one pass over its bytes.
 /// It's what Go's `hmac.New` plus `Reset` amounts to and what the C
@@ -253,7 +247,6 @@ mod tests {
         let h = parse_header(&pkt).unwrap();
         assert_eq!(h.dst_ip, [10, 0, 2, 2]);
         assert_eq!(h.dst_port, 40001);
-        assert_eq!(payload(&pkt).len(), 3);
 
         assert_eq!(
             parse_header(&pkt[..HEADER_LEN - 1]),

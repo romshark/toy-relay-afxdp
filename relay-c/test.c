@@ -20,7 +20,7 @@ static int failures;
 
 static uint16_t be16v(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
 
-/* plain_sum is an independent 16-bit reference for csum_copy and csum_sum. */
+/* plain_sum is an independent 16-bit reference for csum_sum. */
 static uint32_t plain_sum(const uint8_t *b, size_t n)
 {
 	uint32_t sum = 0;
@@ -36,27 +36,17 @@ static uint32_t plain_sum(const uint8_t *b, size_t n)
 
 /* test_checksum walks every length up to two 8-byte blocks past the point the
  * unrolled loop takes over, so the tail path is exercised at every alignment.
- * TestFusedMatchesBuild in internal/ether walks every length for Go, through
- * the builder. */
+ * TestSumMatchesWordSum in internal/ether does the same for Go. */
 static void test_checksum(void)
 {
 	printf("checksum\n");
-	uint8_t src[300], dst[300];
+	uint8_t src[300];
 	for (size_t i = 0; i < sizeof src; i++)
 		src[i] = (uint8_t)(i * 31 + 7);
 
 	for (size_t n = 0; n <= sizeof src; n++) {
-		memset(dst, 0xcc, sizeof dst);
-		uint32_t got = csum_copy(dst, src, n);
+		uint32_t got = csum_sum(src, n);
 		uint32_t want = plain_sum(src, n);
-		CHECK(got == want, "csum_copy(%zu) = %#x, want %#x", n, got, want);
-		CHECK(memcmp(dst, src, n) == 0, "csum_copy(%zu) copied the wrong bytes", n);
-		for (size_t i = n; i < sizeof dst; i++)
-			if (dst[i] != 0xcc) {
-				CHECK(false, "csum_copy(%zu) wrote past the end at %zu", n, i);
-				break;
-			}
-		got = csum_sum(src, n);
 		CHECK(got == want, "csum_sum(%zu) = %#x, want %#x", n, got, want);
 	}
 
@@ -95,8 +85,8 @@ static void test_builder_matches_go(void)
 	builder_init(&b, src_mac, dst_mac, src_ip, 40000, 64, true);
 	uint8_t frame[ETHER_MAX_FRAME];
 	size_t n = builder_layout(&b, frame, dst_ip, 40001, sizeof payload);
-	uint32_t paysum = csum_copy(frame + ETHER_HEADER_LEN, payload, sizeof payload);
-	builder_finish_sum(&b, frame, n, paysum);
+	memcpy(frame + ETHER_HEADER_LEN, payload, sizeof payload);
+	builder_finish_sum(&b, frame, n, csum_sum(payload, sizeof payload));
 
 	CHECK(n == sizeof gold_frame, "frame is %zu bytes, Go writes %zu",
 	      n, sizeof gold_frame);
@@ -129,8 +119,8 @@ static void test_builder_checksums(void)
 	for (size_t li = 0; li < sizeof lens / sizeof *lens; li++) {
 		size_t paylen = lens[li];
 		size_t n = builder_layout(&b, frame, dst_ip, 40001, paylen);
-		uint32_t paysum = csum_copy(frame + ETHER_HEADER_LEN, payload, paylen);
-		builder_finish_sum(&b, frame, n, paysum);
+		memcpy(frame + ETHER_HEADER_LEN, payload, paylen);
+		builder_finish_sum(&b, frame, n, csum_sum(payload, paylen));
 
 		const uint8_t *ip = frame + ETH_LEN;
 		CHECK(plain_sum(ip, IP_LEN) == 0xffff,
@@ -190,8 +180,8 @@ static void test_parse(void)
 	builder_init(&b, src_mac, dst_mac, src_ip, 40000, 64, true);
 	uint8_t frame[ETHER_MAX_FRAME];
 	size_t n = builder_layout(&b, frame, dst_ip, 40001, sizeof payload);
-	uint32_t paysum = csum_copy(frame + ETHER_HEADER_LEN, payload, sizeof payload);
-	builder_finish_sum(&b, frame, n, paysum);
+	memcpy(frame + ETHER_HEADER_LEN, payload, sizeof payload);
+	builder_finish_sum(&b, frame, n, csum_sum(payload, sizeof payload));
 
 	size_t got_len = 0;
 	const uint8_t *got = ether_parse(frame, n, dst_ip, 40001, &got_len);

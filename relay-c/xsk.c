@@ -61,8 +61,8 @@ static int fail(struct xsk *s, int rc)
 	return rc;
 }
 
-/* fill_initial publishes frames [0, rx_size) to the fill ring, once. The
- * TX freelist holds the rest, so no frame is in both. */
+/* fill_initial publishes frames [0, rx_size) to the fill ring, once.
+ * The frames past rx_size stay unused, as they do in cmd/go_afxdp. */
 static void fill_initial(struct xsk *s)
 {
 	uint64_t *addrs = s->fq.desc;
@@ -78,8 +78,7 @@ int xsk_open(struct xsk *s, struct xsk_config c, struct xdp_iface *x)
 	s->fd = -1;
 	if (!c.num_frames) c.num_frames = DEFAULT_NUM_FRAMES;
 	if (!c.frame_size) c.frame_size = DEFAULT_FRAME_SIZE;
-	if (c.tx_only) c.rx_size = 0;
-	else if (!c.rx_size) c.rx_size = DEFAULT_RING;
+	if (!c.rx_size) c.rx_size = DEFAULT_RING;
 	if (!c.tx_size) c.tx_size = DEFAULT_RING;
 	if (!c.cq_size) c.cq_size = DEFAULT_RING;
 	if (!c.batch) c.batch = DEFAULT_BATCH;
@@ -121,24 +120,20 @@ int xsk_open(struct xsk *s, struct xsk_config c, struct xdp_iface *x)
 		.flags = XDP_UMEM_TX_METADATA_LEN,
 		.tx_metadata_len = TX_MD_LEN,
 	};
-	bool has_md = true;
 	if (setsockopt(s->fd, SOL_XDP, XDP_UMEM_REG, &reg, sizeof reg) < 0) {
 		reg.flags = 0;
 		reg.tx_metadata_len = 0;
-		has_md = false;
 		if (setsockopt(s->fd, SOL_XDP, XDP_UMEM_REG, &reg, sizeof reg) < 0)
 			return fail(s, -errno);
 	}
-	s->tx_md_len = has_md ? TX_MD_LEN : 0;
+	s->tx_md_len = reg.tx_metadata_len;
 
-	/* A UMEM-owning socket must register a fill and a completion ring even
-	 * to transmit only; the TX-only socket's fill ring is never populated. */
-	uint32_t fill = c.tx_only ? c.cq_size : c.rx_size;
-	if (setsockopt(s->fd, SOL_XDP, XDP_UMEM_FILL_RING, &fill, sizeof fill) < 0 ||
+	/* This socket never transmits. A UMEM owner must register a completion
+	 * ring, and the TX ring matches underlay/afxdp's geometry. */
+	if (setsockopt(s->fd, SOL_XDP, XDP_UMEM_FILL_RING, &c.rx_size, sizeof c.rx_size) < 0 ||
 	    setsockopt(s->fd, SOL_XDP, XDP_UMEM_COMPLETION_RING, &c.cq_size, sizeof c.cq_size) < 0 ||
-	    setsockopt(s->fd, SOL_XDP, XDP_TX_RING, &c.tx_size, sizeof c.tx_size) < 0)
-		return fail(s, -errno);
-	if (!c.tx_only && setsockopt(s->fd, SOL_XDP, XDP_RX_RING, &c.rx_size, sizeof c.rx_size) < 0)
+	    setsockopt(s->fd, SOL_XDP, XDP_TX_RING, &c.tx_size, sizeof c.tx_size) < 0 ||
+	    setsockopt(s->fd, SOL_XDP, XDP_RX_RING, &c.rx_size, sizeof c.rx_size) < 0)
 		return fail(s, -errno);
 
 	struct xdp_mmap_offsets off;
@@ -148,15 +143,13 @@ int xsk_open(struct xsk *s, struct xsk_config c, struct xdp_iface *x)
 	int rc;
 	if ((rc = ring_map(s, &s->tx, &off.tx, c.tx_size, sizeof(struct xdp_desc), XDP_PGOFF_TX_RING, true)))
 		return fail(s, rc);
-	if (!c.tx_only &&
-	    (rc = ring_map(s, &s->rx, &off.rx, c.rx_size, sizeof(struct xdp_desc), XDP_PGOFF_RX_RING, false)))
+	if ((rc = ring_map(s, &s->rx, &off.rx, c.rx_size, sizeof(struct xdp_desc), XDP_PGOFF_RX_RING, false)))
 		return fail(s, rc);
-	if ((rc = ring_map(s, &s->fq, &off.fr, fill, sizeof(uint64_t), XDP_UMEM_PGOFF_FILL_RING, false)))
+	if ((rc = ring_map(s, &s->fq, &off.fr, c.rx_size, sizeof(uint64_t), XDP_UMEM_PGOFF_FILL_RING, false)))
 		return fail(s, rc);
 	if ((rc = ring_map(s, &s->cq, &off.cr, c.cq_size, sizeof(uint64_t), XDP_UMEM_PGOFF_COMPLETION_RING, false)))
 		return fail(s, rc);
-	if (!c.tx_only)
-		fill_initial(s);
+	fill_initial(s);
 
 	/* Zero-copy with need-wakeup, falling back to copy mode on the errnos
 	 * drivers use to decline; mlx5 says EINVAL. */
@@ -183,33 +176,19 @@ int xsk_open(struct xsk *s, struct xsk_config c, struct xdp_iface *x)
 			return fail(s, -errno);
 		}
 	}
-	if (!c.tx_only && (rc = xdp_register_xsk(x, c.queue, s->fd)))
+	if ((rc = xdp_register_xsk(x, c.queue, s->fd)))
 		return fail(s, rc);
-
-	/* The TX freelist: every frame the receive ring does not own. */
-	s->free_frames = malloc((size_t)(c.num_frames - c.rx_size) * sizeof(uint64_t));
-	if (!s->free_frames)
-		return fail(s, -ENOMEM);
-	for (uint32_t i = c.rx_size; i < c.num_frames; i++)
-		s->free_frames[s->nfree++] = (uint64_t)i * c.frame_size;
-
-	/* Offload needs the headroom, zero-copy, and a device that says so. */
-	bool dev_csum = false;
-	if (has_md && netdev_tx_checksum(x->ifindex, &dev_csum))
-		dev_csum = false;
-	s->csum_offload = has_md && s->zerocopy && dev_csum;
 	return 0;
 }
 
 int xsk_open_shared(struct xsk *s, struct xsk_config c, struct xdp_iface *x, struct xsk *owner)
 {
-	if (!c.tx_only || !owner || owner->fd < 0 || !owner->umem)
+	if (!owner || owner->fd < 0 || !owner->umem)
 		return -EINVAL;
 	memset(s, 0, sizeof *s);
 	s->fd = -1;
 	c.num_frames = owner->num_frames;
 	c.frame_size = owner->frame_size;
-	c.rx_size = 0;
 	if (!c.tx_size) c.tx_size = DEFAULT_RING;
 	if (!c.cq_size) c.cq_size = DEFAULT_RING;
 	if (!c.batch) c.batch = DEFAULT_BATCH;
@@ -267,13 +246,12 @@ int xsk_open_shared(struct xsk *s, struct xsk_config c, struct xdp_iface *x, str
 		return fail(s, -errno);
 	s->zerocopy = (opts & XDP_OPTIONS_ZEROCOPY) != 0;
 
-	/* No freelist of its own, since frames come from owner, but xsk_submit
-	 * reclaims into one when the transmit ring is full, and xsk_completed
-	 * hands those back, so the room has to be there. */
-	s->free_frames = malloc((size_t)c.num_frames * sizeof(uint64_t));
-	if (!s->free_frames)
+	/* Room for every frame xsk_submit can reclaim while the TX ring is full. */
+	s->reclaimed = malloc((size_t)c.num_frames * sizeof(uint64_t));
+	if (!s->reclaimed)
 		return fail(s, -ENOMEM);
 
+	/* Offload needs the headroom, zero-copy, and a device that says so. */
 	bool dev_csum = false;
 	if (s->tx_md_len && netdev_tx_checksum(x->ifindex, &dev_csum))
 		dev_csum = false;
@@ -284,8 +262,8 @@ int xsk_open_shared(struct xsk *s, struct xsk_config c, struct xdp_iface *x, str
 uint32_t xsk_completed(struct xsk *s, uint64_t *out, uint32_t max)
 {
 	uint32_t n = 0;
-	while (n < max && s->nfree > 0)
-		out[n++] = s->free_frames[--s->nfree];
+	while (n < max && s->nreclaimed > 0)
+		out[n++] = s->reclaimed[--s->nreclaimed];
 	struct ring *r = &s->cq;
 	uint32_t entries = r->cached_prod - r->cached_cons;
 	if (entries == 0) {
@@ -327,8 +305,8 @@ void xsk_close(struct xsk *s)
 	for (int i = 0; i < s->nmaps; i++)
 		munmap(s->maps[i].base, s->maps[i].len);
 	s->nmaps = 0;
-	free(s->free_frames);
-	s->free_frames = NULL;
+	free(s->reclaimed);
+	s->reclaimed = NULL;
 }
 
 int xsk_wait(struct xsk *s, int timeout_ms)
@@ -363,15 +341,6 @@ uint32_t xsk_recv(struct xsk *s, struct xsk_desc *out, uint32_t n)
 	return avail;
 }
 
-void xsk_release(struct xsk *s, const struct xsk_desc *d, uint32_t n)
-{
-	uint64_t *addrs = s->fq.desc;
-	for (uint32_t i = 0; i < n; i++)
-		addrs[(s->fq.cached_prod + i) & s->fq.mask] = d[i].addr;
-	s->fq.cached_prod += n;
-	store_rel(s->fq.prod, s->fq.cached_prod);
-}
-
 static uint32_t xsk_poll_completions(struct xsk *s, uint32_t max)
 {
 	struct ring *r = &s->cq;
@@ -388,22 +357,12 @@ static uint32_t xsk_poll_completions(struct xsk *s, uint32_t max)
 	 * aligned chunks, so the low bits are the offset. */
 	uint64_t base_mask = ~(uint64_t)(s->frame_size - 1);
 	for (uint32_t i = 0; i < entries; i++) {
-		s->free_frames[s->nfree++] = addrs[r->cached_cons & r->mask] & base_mask;
+		s->reclaimed[s->nreclaimed++] = addrs[r->cached_cons & r->mask] & base_mask;
 		r->cached_cons++;
 	}
 	if (entries)
 		store_rel(r->cons, r->cached_cons);
 	return entries;
-}
-
-uint64_t xsk_next_frame(struct xsk *s)
-{
-	if (s->nfree == 0) {
-		xsk_poll_completions(s, s->batch);
-		if (s->nfree == 0)
-			return UINT64_MAX;
-	}
-	return s->free_frames[--s->nfree];
 }
 
 static int kick(struct xsk *s)
@@ -445,9 +404,8 @@ int xsk_submit(struct xsk *s, const uint64_t *addrs, const uint32_t *lens, uint3
 		if (offload) {
 			/* In the frame's own headroom, immediately before the packet:
 			 * memory the caller has just written next to. Copied, not
-			 * stored through a cast: in the shared-UMEM path the address
-			 * moves with the received IP header length in steps of 4, and
-			 * flags is a __u64. */
+			 * stored through a cast: the address moves with the received
+			 * IP header length in steps of 4, and flags is a __u64. */
 			struct xsk_tx_metadata md = {
 				.flags = XDP_TXMD_FLAGS_CHECKSUM,
 				.request = {.csum_start = csum_start, .csum_offset = csum_offset},

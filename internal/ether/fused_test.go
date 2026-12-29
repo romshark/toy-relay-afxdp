@@ -1,6 +1,7 @@
 package ether
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math/rand/v2"
 	"testing"
@@ -79,6 +80,30 @@ func TestCopyChecksumCopies(t *testing.T) {
 			t.Errorf("length %d: sum %#x folds to %#x, want %#x",
 				n, sum, ^uint16(sum), want)
 		}
+	}
+}
+
+// TestSumMatchesWordSum tests Sum against the 16-bit reference at every payload length.
+// All-ones and all-zero data cover the carries and the two forms of a
+// ones-complement zero.
+func TestSumMatchesWordSum(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 8))
+	random := make([]byte, wire.MaxPayload)
+	for i := range random {
+		random[i] = byte(rng.Uint32())
+	}
+	for name, src := range map[string][]byte{
+		"random": random,
+		"ones":   bytes.Repeat([]byte{0xff}, wire.MaxPayload),
+		"zeros":  make([]byte, wire.MaxPayload),
+	} {
+		t.Run(name, func(t *testing.T) {
+			for n := range len(src) + 1 {
+				if got, want := Sum(src[:n]), uint32(fold(sumWords(src[:n]))); got != want {
+					t.Fatalf("length %d: Sum = %#x, want %#x", n, got, want)
+				}
+			}
+		})
 	}
 }
 

@@ -22,21 +22,20 @@ import (
 // the relay and everything that starts it, cmd/run's deployments and the
 // acceptance suite, agree on what each flag means.
 type Config struct {
-	In         string
-	Out        string
-	Listen     string
-	Egress     string
-	NextHop    string
-	Queue      int
-	RSS        bool
-	SharedUmem bool
-	Mode       string
-	CPU        int
-	Batch      int
-	Frames     int
-	TTL        int
-	Csum       bool
-	Stats      time.Duration
+	In      string
+	Out     string
+	Listen  string
+	Egress  string
+	NextHop string
+	Queue   int
+	RSS     bool
+	Mode    string
+	CPU     int
+	Batch   int
+	Frames  int
+	TTL     int
+	Csum    bool
+	Stats   time.Duration
 
 	// CPUProfile is where to write the profile that feeds `go build`'s
 	// profile-guided optimisation. Empty writes none.
@@ -62,12 +61,9 @@ func Flags(fs *flag.FlagSet) *Config {
 		"how hard to insist on zero-copy: "+ModeAuto+" asks and takes copy mode if the "+
 			"driver declines, "+ModeZerocopy+" asks and fails if it declines, "+
 			ModeCopy+" asks for copy mode")
-	fs.BoolVar(&c.SharedUmem, "shared-umem", false,
-		"bind the transmit socket over the receive socket's UMEM (XDP_SHARED_UMEM), "+
-			"so that a received frame is forwarded from where it lies and no payload is copied")
 	fs.IntVar(&c.CPU, "cpu", -1, "pin the dataplane to this CPU; -1 to leave it alone")
 	fs.IntVar(&c.Batch, "batch", 64, "frames per receive batch")
-	fs.IntVar(&c.Frames, "frames", 8192, "UMEM frames per socket")
+	fs.IntVar(&c.Frames, "frames", 8192, "UMEM frames")
 	fs.IntVar(&c.TTL, "ttl", 64, "TTL of forwarded packets")
 	fs.BoolVar(&c.Csum, "csum", true, "compute UDP checksums")
 	fs.DurationVar(&c.Stats, "stats", time.Second,
@@ -77,8 +73,8 @@ func Flags(fs *flag.FlagSet) *Config {
 	return &c
 }
 
-// The values -xdp-mode takes. Every AF_XDP relay here has the same three, and
-// the registry names a deployment after the one it passes.
+// The values -xdp-mode takes. Every AF_XDP relay here has the same three,
+// and the registry names a deployment after the one it passes.
 const (
 	// ModeAuto asks for zero-copy and takes copy mode if the driver declines,
 	// which is what a relay that wants to run wants.
@@ -112,9 +108,9 @@ func (c *Config) Resolve() (*Resolved, error) {
 	if c.In == "" {
 		return nil, errors.New("-in is required")
 	}
-	// Every ring is indexed with a mask, by the kernel as well as here, so a
-	// size that is not a power of two indexes into the wrong slot rather than
-	// failing. -frames is halved to size the rings, so it has to be one too.
+	// Every ring is indexed with a mask, by the kernel as well as here, so a size
+	// that is not a power of two indexes into the wrong slot rather than failing.
+	// -frames is halved to size the rings, so it has to be one too.
 	if c.Frames < 4 || c.Frames&(c.Frames-1) != 0 {
 		return nil, fmt.Errorf("-frames must be a power of two, got %d", c.Frames)
 	}
@@ -195,16 +191,14 @@ type Sockets struct {
 	restoreRSS func() error
 }
 
-// Open steers RSS, attaches the XDP programs and binds both sockets, each with
-// a UMEM of its own. The caller must Close the result, including when it later
-// fails to start.
-func (r *Resolved) Open() (*Sockets, error) { return r.open(r.SharedUmem) }
-
-// WantZerocopy reports whether the deployment asked for zero-copy at all, so
-// that a relay can tell a driver's refusal from its own -xdp-mode=copy.
+// WantZerocopy reports whether the deployment asked for zero-copy at all,
+// so that a relay can tell a driver's refusal from its own -xdp-mode=copy.
 func (r *Resolved) WantZerocopy() bool { return r.Mode != ModeCopy }
 
-func (r *Resolved) open(shared bool) (_ *Sockets, err error) {
+// Open steers RSS, attaches the XDP programs and binds both sockets over one
+// UMEM, which the receive socket owns. The caller must Close the result,
+// including when it later fails to start.
+func (r *Resolved) Open() (_ *Sockets, err error) {
 	s := &Sockets{}
 	// Anything already built has to come down if a later step fails, or the
 	// NIC is left in XDP mode with the RSS table collapsed onto one queue.
@@ -230,8 +224,7 @@ func (r *Resolved) open(shared bool) (_ *Sockets, err error) {
 	// frame in the driver, looks the destination address and port up in a map,
 	// and redirects the matches into this socket. Everything else, ARP, ICMP
 	// and other ports, carries on into the kernel stack untouched, which is
-	// why this relay needs no firewall rule to keep the kernel off its
-	// traffic.
+	// why this relay needs no firewall rule to keep the kernel off its traffic.
 	s.rxIface, err = afxdp.NewInterface(r.In)
 	if err != nil {
 		return nil, fmt.Errorf("attach the XDP program to %s: %w", r.In, err)
@@ -242,8 +235,8 @@ func (r *Resolved) open(shared bool) (_ *Sockets, err error) {
 
 	// The receive socket transmits nothing, but a UMEM-owning socket still
 	// registers a TX and a completion ring. They are sized like the RX ring,
-	// and afxdp.Open parks the frames the fill ring does not take, half the
-	// UMEM, in a TX freelist this socket never uses. relay-c and relay-rs
+	// and afxdp.Open parks the frames the fill ring does not take, half the UMEM,
+	// in a TX freelist this socket never uses. relay-c and relay-rs
 	// size theirs the same way, so the rows stay comparable.
 	rxConf := afxdp.SocketConfig{
 		QueueID:   uint32(r.Queue),
@@ -284,23 +277,18 @@ func (r *Resolved) open(shared bool) (_ *Sockets, err error) {
 		CqSize:    uint32(r.Frames / 2),
 		BatchSize: uint32(r.Batch),
 		TxOnly:    true,
-
-		NoZerocopyFallback: r.Mode == ModeZerocopy,
 	}
 	if err := txConf.ValidateAndSetDefaults(); err != nil {
 		return nil, fmt.Errorf("transmit socket: %w", err)
 	}
-	if shared {
-		s.Tx, err = afxdp.OpenShared(txConf, s.txIface, s.Rx)
-	} else {
-		s.Tx, err = afxdp.Open(txConf, s.txIface, true, r.WantZerocopy())
-	}
+	// The bind takes no mode flag: the kernel applies the UMEM's mode.
+	s.Tx, err = afxdp.OpenShared(txConf, s.txIface, s.Rx)
 	if err != nil {
 		return nil, fmt.Errorf("open TX queue %d on %s: %w", r.Queue, r.Out, err)
 	}
 
-	// afxdp.Open publishes frames [0, RxSize) before returning. Republishing
-	// them would list each frame twice and let the NIC overwrite unread frames.
+	// afxdp.Open publishes frames [0, RxSize) before returning. Republishing them
+	// would list each frame twice and let the NIC overwrite unread frames.
 	// The dataplane returns consumed frames through ReleaseBatch.
 	return s, nil
 }
@@ -320,8 +308,8 @@ func (s *Sockets) Close() {
 		_ = s.rxIface.Close()
 	}
 	// Last, and reported rather than returned: leaving the RSS table collapsed
-	// onto one queue silently halves the next unrelated thing that uses this
-	// NIC, so a failure here has to be seen even on a path that ignores errors.
+	// onto one queue silently halves the next unrelated thing that uses this NIC,
+	// so a failure here has to be seen even on a path that ignores errors.
 	if s.restoreRSS != nil {
 		if err := s.restoreRSS(); err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "xdprelay: %v\n", err)
@@ -338,7 +326,8 @@ func (s *Sockets) Report() {
 	}
 	if st, err := s.Rx.Stats(); err == nil {
 		if st.RxDropped+st.RxRingFull+st.RxFillRingEmptyDescs+st.RxInvalidDescs > 0 {
-			fmt.Printf("  rx socket: %d dropped, %d ring full, %d fill ring empty, %d invalid descs\n",
+			fmt.Printf(
+				"  rx socket: %d dropped, %d ring full, %d fill ring empty, %d invalid descs\n",
 				st.RxDropped, st.RxRingFull, st.RxFillRingEmptyDescs, st.RxInvalidDescs)
 		}
 	}
@@ -358,9 +347,9 @@ type Signals struct {
 	c chan os.Signal
 }
 
-// CatchSignals starts holding SIGINT and SIGTERM. Call it before
-// [Resolved.Open], and defer [Signals.Release] before deferring
-// [Sockets.Close], so the release runs after the restore.
+// CatchSignals starts holding SIGINT and SIGTERM. Call it before [Resolved.Open],
+// and defer [Signals.Release] before deferring [Sockets.Close],
+// so the release runs after the restore.
 func CatchSignals() *Signals {
 	s := &Signals{c: make(chan os.Signal, 1)}
 	signal.Notify(s.c, os.Interrupt, syscall.SIGTERM)
@@ -370,8 +359,8 @@ func CatchSignals() *Signals {
 // Release gives SIGINT and SIGTERM their default action back.
 func (s *Signals) Release() { signal.Stop(s.c) }
 
-// Session is the stop signal and the statistics reporter, which both relays
-// drive identically.
+// Session is the stop signal and the statistics reporter,
+// which both relays drive identically.
 type Session struct {
 	Stats    relaystats.Stats
 	Stopping atomic.Bool
@@ -399,8 +388,8 @@ func NewSession(sigs *Signals, statsEvery time.Duration) *Session {
 	return s
 }
 
-// Close stops the reporter and prints the summary for the run. Signals keep
-// being held until [Signals.Release].
+// Close stops the reporter and prints the summary for the run.
+// Signals keep being held until [Signals.Release].
 func (s *Session) Close() {
 	close(s.stop)
 	s.Stats.Summary(time.Since(s.start))

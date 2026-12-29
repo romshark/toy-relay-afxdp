@@ -41,33 +41,22 @@ func run() error {
 	defer socks.Close()
 
 	// Checksum offload requires zero-copy mode and device support.
-	// Software checksum calculation shares the payload-copy pass.
 	offload := *wantOffload && r.Csum && socks.Tx.IsCsumOffload()
 
 	fmt.Printf("go_afxdp: receiving on %s (%s queue %d), sending from %s (%s)\n",
 		r.Listen, r.In, r.Queue, r.EgressAddr, r.Out)
-	umem, frames := "", "%d UMEM frames per socket"
-	if r.SharedUmem {
-		umem, frames = ", one UMEM shared by both sockets", "%d UMEM frames"
-	}
-	fmt.Printf("  AF_XDP, one goroutine%s; rx zerocopy=%v, "+
-		"tx zerocopy=%v, batch %d (-xdp-mode %s)\n",
-		umem, socks.Rx.IsZerocopy(), socks.Tx.IsZerocopy(), r.Batch, r.Mode)
-	fmt.Printf("  "+frames+"; next hop %s is %s; UDP checksums %v\n",
+	fmt.Printf("  AF_XDP, one goroutine, one UMEM shared by both sockets; "+
+		"rx zerocopy=%v, tx zerocopy=%v, batch %d (-xdp-mode %s)\n",
+		socks.Rx.IsZerocopy(), socks.Tx.IsZerocopy(), r.Batch, r.Mode)
+	fmt.Printf("  %d UMEM frames; next hop %s is %s; UDP checksums %v\n",
 		r.Frames, r.PeerIP, r.PeerMAC, r.Csum)
 	switch {
-	case offload && r.SharedUmem:
-		fmt.Printf("  UDP checksum offloaded to the NIC: " +
-			"the payload is read once, for the MAC, and never copied\n")
-	case r.Csum && r.SharedUmem:
-		fmt.Printf("  UDP checksum on the CPU: " +
-			"the payload is read twice, and never copied\n")
 	case offload:
 		fmt.Printf("  UDP checksum offloaded to the NIC: " +
-			"the payload is walked once, for the MAC\n")
+			"the payload is read once, for the MAC, and never copied\n")
 	case r.Csum:
-		fmt.Printf("  UDP checksum folded into the copy: " +
-			"two walks over the payload, not three\n")
+		fmt.Printf("  UDP checksum on the CPU: " +
+			"the payload is read twice, and never copied\n")
 	}
 	if r.Csum && !offload && *wantOffload {
 		fmt.Printf("  note: the device does not offer checksum offload on this queue\n")
@@ -90,119 +79,10 @@ func run() error {
 	}
 
 	sess := xdprelay.NewSession(sigs, r.Stats)
-	dataplane := forward
-	if r.SharedUmem {
-		dataplane = forwardShared
-	}
-	err = dataplane(socks, r.Builder(), wire.NewSigner(r.Key), r, sess, offload)
+	err = forward(socks, r.Builder(), wire.NewSigner(r.Key), r, sess, offload)
 	sess.Close()
 	socks.Report()
 	return err
-}
-
-// forward relays batches between separate UMEMs. It combines payload copying
-// and software checksum calculation with [ether.CopyChecksum].
-func forward(
-	socks *xdprelay.Sockets, build *ether.Builder, signer *wire.Signer,
-	r *xdprelay.Resolved, sess *xdprelay.Session, offload bool,
-) error {
-	if r.CPU >= 0 {
-		unlock, err := pin.LockAndPin(r.CPU)
-		if err != nil {
-			return fmt.Errorf("pin to CPU %d: %w", r.CPU, err)
-		}
-		defer unlock()
-	}
-
-	rx, tx := socks.Rx, socks.Tx
-	listenIP, listenPort := r.ListenIP, r.ListenPort
-	frames := make([]afxdp.Frame, r.Batch)
-	addrs := make([]uint64, 0, r.Batch)
-	lens := make([]uint32, 0, r.Batch)
-	var c relaystats.Local
-
-	for {
-		if sess.Stopping.Load() {
-			sess.Stats.Publish(&c)
-			return nil
-		}
-		got := rx.Receive(frames)
-		if len(got) == 0 {
-			// Nothing in the ring. This is the only syscall on the receive path,
-			// and a relay that is keeping up never reaches it.
-			if err := rx.Wait(100); err != nil {
-				return fmt.Errorf("wait: %w", err)
-			}
-			continue
-		}
-
-		addrs, lens = addrs[:0], lens[:0]
-		for i := range got {
-			c.RxPackets++
-			c.RxBytes += uint64(len(got[i].Buf))
-
-			// Parse locates the payload and keeps validation identical across relays.
-			pkt, ok := ether.Parse(got[i].Buf, listenIP, listenPort)
-			if !ok {
-				c.Filtered++
-				continue
-			}
-			h, err := wire.ParseHeader(pkt)
-			if err != nil {
-				if errors.Is(err, wire.ErrTooLong) {
-					c.Oversize++
-				} else {
-					c.Malformed++
-				}
-				continue
-			}
-			if !signer.Verify(pkt) {
-				c.BadMAC++
-				continue
-			}
-
-			// Separate sockets use separate UMEMs, so forwarding requires a copy.
-			f := tx.NextFrame()
-			if f.Buf == nil {
-				c.TxErrors++
-				continue
-			}
-			payload := wire.Payload(pkt)
-			l, body := build.Layout(f.Buf, h.DstIP, h.DstPort, len(payload))
-
-			// Software checksum calculation shares the copy pass.
-			if offload {
-				copy(body, payload)
-				build.FinishOffload(f.Buf[:l.Len], l)
-			} else {
-				build.FinishSum(f.Buf[:l.Len], l, ether.CopyChecksum(body, payload))
-			}
-			addrs = append(addrs, f.Addr)
-			lens = append(lens, uint32(l.Len))
-			c.TxBytes += uint64(l.Len)
-		}
-
-		// Release the full batch with one fill-ring producer update.
-		rx.ReleaseBatch(got)
-
-		if len(addrs) > 0 {
-			var err error
-			if offload {
-				_, err = tx.SubmitBatchCsumOffload(addrs, lens,
-					ether.CsumStart, ether.CsumOffset)
-			} else {
-				_, err = tx.SubmitBatch(addrs, lens)
-			}
-			if err != nil {
-				return fmt.Errorf("submit: %w", err)
-			}
-			if err := tx.FlushTx(); err != nil {
-				return fmt.Errorf("flush: %w", err)
-			}
-			c.TxPackets += uint64(len(addrs))
-		}
-		sess.Stats.Tick(&c)
-	}
 }
 
 // rewrite builds the outgoing frame in the received buffer. The new headers
@@ -217,9 +97,9 @@ func rewrite(
 	return off, l, frame
 }
 
-// forwardShared relays batches through one UMEM. Rejected frames return
+// forward relays batches through one UMEM. Rejected frames return
 // directly to the fill ring. Transmitted frames return after completion.
-func forwardShared(
+func forward(
 	socks *xdprelay.Sockets, build *ether.Builder, signer *wire.Signer,
 	r *xdprelay.Resolved, sess *xdprelay.Session, offload bool,
 ) error {
@@ -266,6 +146,8 @@ func forwardShared(
 		got := rx.Receive(frames)
 		if len(got) == 0 {
 			recycle()
+			// This is the only syscall on the receive path, and a relay that
+			// is keeping up never reaches it.
 			if err := rx.Wait(100); err != nil {
 				return fmt.Errorf("wait: %w", err)
 			}

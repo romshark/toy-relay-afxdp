@@ -41,7 +41,7 @@ struct options {
 	const char *in, *out, *listen, *egress, *next_hop;
 	int queue, cpu, batch, frames, ttl;
 	const char *mode;        /* -xdp-mode: auto, zerocopy or copy */
-	bool rss, csum, csum_offload, shared_umem;
+	bool rss, csum, csum_offload;
 	double stats_s;
 };
 
@@ -86,7 +86,7 @@ static void usage(void)
 	fprintf(stderr,
 		"usage: c_afxdp -in IFACE [-out IFACE] [-listen IP:PORT] [-egress IP:PORT]\n"
 		"    [-next-hop IP] [-queue N] [-rss=false] [-xdp-mode auto|zerocopy|copy]\n"
-		"    [-shared-umem] [-cpu N] [-batch N] [-frames N]\n"
+		"    [-cpu N] [-batch N] [-frames N]\n"
 		"    [-ttl N] [-csum=false] [-csum-offload=false] [-stats DURATION]\n");
 	exit(2);
 }
@@ -100,7 +100,7 @@ static void parse_options(int argc, char **argv, struct options *o)
 		.rss = true, .csum = true, .csum_offload = true, .stats_s = 1,
 	};
 	enum { IN = 1, OUT, LISTEN, EGRESS, NEXTHOP, QUEUE, RSS, MODE, CPU, BATCH, FRAMES,
-	       TTL, CSUM, CSUMOFF, SHAREDUMEM, STATS, CPUPROF, HELP };
+	       TTL, CSUM, CSUMOFF, STATS, CPUPROF, HELP };
 	static const struct option longopts[] = {
 		{"in", required_argument, 0, IN}, {"out", required_argument, 0, OUT},
 		{"listen", required_argument, 0, LISTEN}, {"egress", required_argument, 0, EGRESS},
@@ -109,7 +109,6 @@ static void parse_options(int argc, char **argv, struct options *o)
 		{"cpu", required_argument, 0, CPU}, {"batch", required_argument, 0, BATCH},
 		{"frames", required_argument, 0, FRAMES}, {"ttl", required_argument, 0, TTL},
 		{"csum", optional_argument, 0, CSUM}, {"csum-offload", optional_argument, 0, CSUMOFF},
-		{"shared-umem", optional_argument, 0, SHAREDUMEM},
 		{"stats", required_argument, 0, STATS}, {"cpuprofile", required_argument, 0, CPUPROF},
 		{"help", no_argument, 0, HELP}, {0},
 	};
@@ -130,7 +129,6 @@ static void parse_options(int argc, char **argv, struct options *o)
 		case TTL: o->ttl = parse_int(optarg, "-ttl"); break;
 		case CSUM: o->csum = parse_bool(optarg, "-csum"); break;
 		case CSUMOFF: o->csum_offload = parse_bool(optarg, "-csum-offload"); break;
-		case SHAREDUMEM: o->shared_umem = parse_bool(optarg, "-shared-umem"); break;
 		case STATS: o->stats_s = parse_duration(optarg, "-stats"); break;
 		case CPUPROF: warnf("-cpuprofile: no profiler here; ignored"); break;
 		default: usage();
@@ -240,135 +238,6 @@ struct relay {
 	struct counters c;
 };
 
-/* forward returns NULL when a signal stopped it, or what went wrong. It does
- * not die: main prints the counters either way, and a run that failed is the
- * one whose counters are most wanted. cmd/go_afxdp does the same. */
-static const char *forward(struct relay *r, double stats_every, double start)
-{
-	const char *err = NULL;
-	struct xsk_desc *got = malloc(r->batch * sizeof *got);
-	uint64_t *addrs = malloc(r->batch * sizeof *addrs);
-	uint32_t *lens = malloc(r->batch * sizeof *lens);
-	if (!got || !addrs || !lens) {
-		err = "out of memory";
-		goto out;
-	}
-	uint8_t *umem = r->rx.umem, *tx_umem = r->tx.umem;
-	uint32_t tx_md = r->tx.tx_md_len;
-	struct counters *c = &r->c;
-	double last_report = start;
-	uint64_t last_rx = 0, last_tx = 0, last_bytes = 0;
-	unsigned rounds = 0;
-
-	while (!stopping) {
-		uint32_t n = xsk_recv(&r->rx, got, r->batch);
-		if (n == 0) {
-			/* Nothing in the ring. The only syscall on the receive path,
-			 * and a relay that is keeping up never reaches it. */
-			if (xsk_wait(&r->rx, 100) < 0) {
-				err = failed("poll");
-				break;
-			}
-			/* An idle round already cost 100 ms; the clock is free. */
-			rounds = 255;
-			goto report;
-		}
-
-		uint32_t ntx = 0;
-		for (uint32_t i = 0; i < n; i++) {
-			const uint8_t *frame = umem + got[i].addr;
-			c->rx_packets++;
-			c->rx_bytes += got[i].len;
-
-			size_t pktlen;
-			const uint8_t *pkt = ether_parse(frame, got[i].len, r->listen_ip, r->listen_port, &pktlen);
-			if (!pkt) {
-				c->filtered++;
-				continue;
-			}
-			enum wire_check wc = wire_check(pkt, pktlen);
-			if (wc != WIRE_OK) {
-				if (wc == WIRE_OVERSIZE)
-					c->oversize++;
-				else
-					c->malformed++;
-				continue;
-			}
-			/* Before anything in the header is believed, including where
-			 * it says to go. */
-			if (!verifier_ok(r->verifier, pkt, pktlen)) {
-				c->bad_mac++;
-				continue;
-			}
-
-			uint64_t addr = xsk_next_frame(&r->tx);
-			if (addr == UINT64_MAX) {
-				c->tx_errors++;
-				continue;
-			}
-			uint8_t *out = tx_umem + addr + tx_md;
-			const uint8_t *payload = pkt + WIRE_HEADER_LEN;
-			size_t paylen = pktlen - WIRE_HEADER_LEN;
-			uint16_t dst_port = (uint16_t)(pkt[WIRE_OFF_DST_PORT] << 8 | pkt[WIRE_OFF_DST_PORT + 1]);
-			size_t len = builder_layout(&r->build, out, pkt + WIRE_OFF_DST_IP, dst_port, paylen);
-			/* The one walk over the payload that has to happen. With the
-			 * checksum on the NIC it is a memcpy; otherwise the sum comes
-			 * out of the same pass. */
-			if (r->offload) {
-				memcpy(out + ETHER_HEADER_LEN, payload, paylen);
-				builder_finish_offload(&r->build, out, len);
-			} else {
-				builder_finish_sum(&r->build, out, len,
-						   csum_copy(out + ETHER_HEADER_LEN, payload, paylen));
-			}
-			addrs[ntx] = addr;
-			lens[ntx] = (uint32_t)len;
-			ntx++;
-			c->tx_bytes += len;
-		}
-
-		/* Back to the fill ring in one go. */
-		xsk_release(&r->rx, got, n);
-
-		if (ntx) {
-			if (xsk_submit(&r->tx, addrs, lens, ntx, r->offload, CSUM_START, CSUM_OFFSET) < 0) {
-				err = failed("submit");
-				break;
-			}
-			if (xsk_flush_tx(&r->tx) < 0) {
-				err = failed("flush");
-				break;
-			}
-			c->tx_packets += ntx;
-		}
-
-report:
-		/* The clock once every few hundred rounds, not every packet. */
-		if (stats_every > 0 && (++rounds & 255) == 0) {
-			double t = now();
-			if (t - last_report >= stats_every) {
-				char a[32], b[32];
-				double dt = t - last_report;
-				printf("[%6.1fs] in %s pps  out %s pps  %.3f Gbit/s in  %llu rx total\n",
-				       t - start, si((c->rx_packets - last_rx) / dt, a, sizeof a),
-				       si((c->tx_packets - last_tx) / dt, b, sizeof b),
-				       (c->rx_bytes - last_bytes) * 8 / dt / 1e9,
-				       (unsigned long long)c->rx_packets);
-				fflush(stdout);
-				last_report = t;
-				last_rx = c->rx_packets;
-				last_tx = c->tx_packets;
-				last_bytes = c->rx_bytes;
-			}
-		}
-	}
-out:
-	free(got);
-	free(addrs);
-	free(lens);
-	return err;
-}
-
 /* Return completed TX frames to the ingress fill ring before RX can starve. */
 static void recycle(struct relay *r, uint64_t *done, uint32_t max)
 {
@@ -382,9 +251,13 @@ static void recycle(struct relay *r, uint64_t *done, uint32_t max)
 	}
 }
 
-/* forward_zc relays batches through one UMEM. Rejected frames return directly
- * to the fill ring. Transmitted frames return after completion. */
-static const char *forward_zc(struct relay *r, double stats_every, double start)
+/* forward relays batches through one UMEM. Rejected frames return directly to
+ * the fill ring. Transmitted frames return after completion.
+ *
+ * It returns NULL when a signal stopped it, or what went wrong. It doesn't die:
+ * main prints the counters either way, and a run that failed is the one
+ * whose counters are most wanted. cmd/go_afxdp does the same. */
+static const char *forward(struct relay *r, double stats_every, double start)
 {
 	const char *err = NULL;
 	struct xsk_desc *got = malloc(r->batch * sizeof *got);
@@ -409,10 +282,13 @@ static const char *forward_zc(struct relay *r, double stats_every, double start)
 		uint32_t n = xsk_recv(&r->rx, got, r->batch);
 		if (n == 0) {
 			recycle(r, done, done_max);
+			/* The only syscall on the receive path, and a relay that is
+			 * keeping up never reaches it. */
 			if (xsk_wait(&r->rx, 100) < 0) {
 				err = failed("poll");
 				break;
 			}
+			/* An idle round already cost 100 ms; the clock is free. */
 			rounds = 255;
 			goto report;
 		}
@@ -439,6 +315,8 @@ static const char *forward_zc(struct relay *r, double stats_every, double start)
 				back[nback++] = got[i].addr;
 				continue;
 			}
+			/* Before anything in the header is believed, including where
+			 * it says to go. */
 			if (!verifier_ok(r->verifier, pkt, pktlen)) {
 				c->bad_mac++;
 				back[nback++] = got[i].addr;
@@ -457,8 +335,8 @@ static const char *forward_zc(struct relay *r, double stats_every, double start)
 			uint8_t *out = frame + off;
 			size_t len = builder_layout(&r->build, out, dst_ip, dst_port, paylen);
 			/* The MAC check has read the payload once. With the checksum
-			 * on the NIC it is not read again; otherwise once more, for
-			 * the sum. It is never written. */
+			 * on the NIC it is not read again; otherwise once more,
+			 * for the sum. It's never written. */
 			if (r->offload)
 				builder_finish_offload(&r->build, out, len);
 			else
@@ -490,6 +368,7 @@ static const char *forward_zc(struct relay *r, double stats_every, double start)
 		recycle(r, done, done_max);
 
 report:
+		/* The clock once every few hundred rounds, not every packet. */
 		if (stats_every > 0 && (++rounds & 255) == 0) {
 			double t = now();
 			if (t - last_report >= stats_every) {
@@ -591,14 +470,8 @@ int main(int argc, char **argv)
 	struct xsk_config txc = {
 		.queue = (uint32_t)o.queue, .num_frames = (uint32_t)o.frames,
 		.tx_size = half, .cq_size = half, .batch = r.batch,
-		.tx_only = true, .prefer_zerocopy = strcmp(o.mode, "copy") != 0,
-		.no_fallback = strcmp(o.mode, "zerocopy") == 0,
 	};
-	if (o.shared_umem)
-		rc = xsk_open_shared(&r.tx, txc, &xout, &r.rx);
-	else
-		rc = xsk_open(&r.tx, txc, &xout);
-	if (rc)
+	if ((rc = xsk_open_shared(&r.tx, txc, &xout, &r.rx)))
 		die("open TX queue %d on %s: %s", o.queue, o.out, strerror(-rc));
 
 	r.offload = o.csum_offload && o.csum && r.tx.csum_offload;
@@ -606,22 +479,15 @@ int main(int argc, char **argv)
 	printf("c_afxdp: receiving on %s (%s queue %d), sending from %d.%d.%d.%d:%d (%s)\n",
 	       o.listen, o.in, o.queue, egress_ip[0], egress_ip[1], egress_ip[2], egress_ip[3],
 	       egress_port, o.out);
-	printf("  AF_XDP in C, one thread%s; rx zerocopy=%s, tx zerocopy=%s, batch %d (-xdp-mode %s)\n",
-	       o.shared_umem ? ", one UMEM shared by both sockets" : "",
+	printf("  AF_XDP in C, one thread, one UMEM shared by both sockets; rx zerocopy=%s, tx zerocopy=%s, batch %d (-xdp-mode %s)\n",
 	       r.rx.zerocopy ? "true" : "false", r.tx.zerocopy ? "true" : "false", o.batch, o.mode);
-	printf("  %d UMEM frames%s; next hop %s is %02x:%02x:%02x:%02x:%02x:%02x; UDP checksums %s\n",
-	       o.frames, o.shared_umem ? "" : " per socket", peer_ip, peer_mac[0], peer_mac[1], peer_mac[2], peer_mac[3], peer_mac[4],
+	printf("  %d UMEM frames; next hop %s is %02x:%02x:%02x:%02x:%02x:%02x; UDP checksums %s\n",
+	       o.frames, peer_ip, peer_mac[0], peer_mac[1], peer_mac[2], peer_mac[3], peer_mac[4],
 	       peer_mac[5], o.csum ? "true" : "false");
-	if (r.offload && o.shared_umem) {
+	if (r.offload) {
 		printf("  UDP checksum offloaded to the NIC: the payload is read once, for the MAC, and never copied\n");
-	} else if (o.csum && o.shared_umem) {
-		printf("  UDP checksum on the CPU: the payload is read twice, and never copied\n");
-		if (o.csum_offload)
-			printf("  note: the device does not offer checksum offload on this queue\n");
-	} else if (r.offload) {
-		printf("  UDP checksum offloaded to the NIC: the payload is walked once, for the MAC\n");
 	} else if (o.csum) {
-		printf("  UDP checksum folded into the copy: two walks over the payload, not three\n");
+		printf("  UDP checksum on the CPU: the payload is read twice, and never copied\n");
 		if (o.csum_offload)
 			printf("  note: the device does not offer checksum offload on this queue\n");
 	}
@@ -639,8 +505,7 @@ int main(int argc, char **argv)
 	}
 
 	double start = now();
-	const char *err = o.shared_umem ? forward_zc(&r, o.stats_s, start)
-					: forward(&r, o.stats_s, start);
+	const char *err = forward(&r, o.stats_s, start);
 	summary(&r.c, now() - start, &r.rx, &r.tx);
 	if (err)
 		die("%s", err);
